@@ -115,7 +115,7 @@ Bidirectional adapters implement `ModelClient::connect` and select
 playback stay in the host. See [bidirectional sessions](doc/bidirectional-model-sessions.md)
 for adapter contracts and reconnect behavior.
 
-The [voice example](examples/voice/README.md) connects `RealtimeClient` to a live
+The [voice example](examples/voice/README.md) connects its Python IPC bridge to a live
 microphone and speaker, with the official Qwen Python SDK over IPC and sandboxed tools:
 
 ```bash

@@ -40,8 +40,8 @@ native results or observations. `ToolAccepted` means admission, not successful
 completion; an adapter may wait for `ToolCompleted` to answer a native function
 call. The bidirectional transport does not require Chat Completions envelopes.
 
-The core supplies the contracts and execution engine. `canary-agent-openai`
-provides a `RealtimeClient` WebSocket adapter for the OpenAI Realtime protocol.
+`canary-agent-openai` provides request-based Chat Completions and Responses adapters,
+not a realtime WebSocket adapter.
 `examples/voice` owns the Qwen-specific adapter and official Python SDK worker,
 along with microphone capture, resampling, and playback. Qwen protocol details
 are not part of `canary-agent-openai`.
