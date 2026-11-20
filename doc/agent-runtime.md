@@ -1,5 +1,8 @@
 # Canary ReAct Agent Runtime
 
+> Historical design: this document describes the previous full-duplex runtime.
+> For the current request-based runtime, see [steering](../canary-agent-runtime/doc/steering.md).
+
 ## Core Idea
 
 An active interaction does not have exclusive ownership of its input history.

@@ -11,4 +11,6 @@ serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]
+canary-agent-store-json = { path = "../canary-agent-store-json" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

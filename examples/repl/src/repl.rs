@@ -1,6 +1,7 @@
-use canary_agent_kernel::{TurnItemKind, TurnStatus};
+use canary_agent_kernel::TurnStatus;
 use canary_agent_runtime::{
-    Agent, AgentError, ModelStreamEvent, Result, ThreadStore, TurnConfig, TurnEvent, TurnOutcome,
+    Agent, AgentError, Result, ThreadStore, TurnModelEvent, TurnOutcome, TurnStateEvent,
+    TurnStreamEvent,
 };
 use canary_agent_store_json::JsonFileThreadStore;
 use std::io::{self, BufRead, Write};
@@ -9,7 +10,9 @@ use tokio::sync::mpsc;
 
 pub async fn run(agent: Agent, store: Arc<JsonFileThreadStore>, thread_id: String) -> Result<()> {
     println!("thread: {thread_id}");
-    println!("Enter messages while the agent is working. /quit exits; Ctrl+C aborts an open turn.");
+    println!(
+        "Enter refinements while the agent is working. /quit exits; Ctrl+C aborts a running turn."
+    );
     // A dedicated OS thread avoids Tokio stdin's uncancellable blocking read
     // keeping runtime shutdown alive after Ctrl+C.
     let (sender, mut input) = mpsc::channel(16);
@@ -33,20 +36,20 @@ async fn run_interactions(
     thread_id: &str,
     input: &mut mpsc::Receiver<io::Result<String>>,
 ) -> Result<()> {
-    let mut recovery = store.load(thread_id).await.ok().is_some_and(|thread| {
-        thread.turns.last().is_some_and(|turn| {
-            turn.status != TurnStatus::Completed
-                && turn
-                    .items
-                    .iter()
-                    .any(|item| matches!(item.kind, TurnItemKind::TurnOpened))
-        })
-    });
+    let mut recovery = match store.load(thread_id).await {
+        Ok(thread) => thread
+            .turns
+            .last()
+            .is_some_and(|turn| turn.status == TurnStatus::Running),
+        Err(AgentError::ThreadNotFound(_)) => false,
+        Err(error) => return Err(error),
+    };
     let mut pending_input = None;
     loop {
-        let mut turn = if recovery {
+        let initial = if recovery {
             recovery = false;
-            agent.recover_turn(thread_id, TurnConfig::default()).await?
+            println!("[recovering turn]");
+            None
         } else {
             print!("> ");
             io::stdout().flush()?;
@@ -64,71 +67,176 @@ async fn run_interactions(
             if line.trim().is_empty() {
                 continue;
             }
-            agent
-                .open_turn(
-                    thread_id,
-                    line,
-                    serde_json::json!({}),
-                    TurnConfig::default(),
-                )
-                .await?
+            Some(line)
         };
-        let handle = turn.handle();
         let mut exit = false;
-        let mut streamed = false;
-        loop {
-            tokio::select! {
-                signal = tokio::signal::ctrl_c() => { signal?; handle.abort(); break; }
-                line = input.recv() => match line {
-                    Some(Ok(line)) if matches!(line.trim(), "/quit" | "/exit") => { exit = true; handle.abort(); break; }
-                    Some(Ok(line)) if !line.trim().is_empty() => {
-                        if handle.append_input(line.clone()).await.is_err() {
-                            pending_input = Some(line);
-                            break;
+        let mut display = TurnDisplay::new(io::stdout());
+        let mut display_error = None;
+        let mut input_error = None;
+        let outcome = {
+            let turn = async {
+                let on_event = |event| {
+                    if display_error.is_none() {
+                        display_error = display.render(event).err();
+                    }
+                };
+                match initial {
+                    Some(line) => {
+                        agent
+                            .run_turn(thread_id, line, serde_json::json!({}), on_event)
+                            .await
+                    }
+                    None => agent.recover_turn(thread_id, on_event).await,
+                }
+            };
+            tokio::pin!(turn);
+            loop {
+                tokio::select! {
+                    // Poll the turn first so it registers before accepting steering.
+                    biased;
+                    result = &mut turn => break result,
+                    signal = tokio::signal::ctrl_c() => {
+                        input_error = signal.err();
+                        abort_active_turn(agent, thread_id)?;
+                        break turn.await;
+                    }
+                    line = input.recv(), if pending_input.is_none() => match line {
+                        Some(Ok(line)) if matches!(line.trim(), "/quit" | "/exit") => {
+                            exit = true;
+                            abort_active_turn(agent, thread_id)?;
+                            break turn.await;
                         }
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Err(AgentError::Io(error)),
-                    None => { exit = true; handle.abort(); break; }
-                },
-                event = turn.next_event() => match event {
-                    Ok(TurnEvent::Model { event: ModelStreamEvent::AssistantDelta { text }, .. }) => {
-                        streamed = true; print!("{text}"); io::stdout().flush()?;
-                    }
-                    Ok(TurnEvent::ItemCommitted { item }) => match item.kind {
-                        TurnItemKind::InferenceStarted { .. } => streamed = false,
-                        TurnItemKind::InferenceInterrupted { .. } => println!("\n[response interrupted]"),
-                        TurnItemKind::ModelResponse { text: Some(text), .. } if !streamed => println!("{text}"),
-                        TurnItemKind::ToolAccepted { name, operation_id, .. } => println!("\n[accepted] {name}: {operation_id}"),
-                        TurnItemKind::ToolCompleted { name, result, .. } => println!("\n[completed] {name}: {}", serde_json::to_string(&result)?),
-                        TurnItemKind::ToolSuspended { operation_id, .. } => println!("\n[suspended] {operation_id}; resolve through the host API"),
-                        TurnItemKind::ToolIndeterminate { operation_id, reason } => println!("\n[indeterminate] {operation_id}: {reason}"),
-                        _ => {}
+                        Some(Ok(line)) if !line.trim().is_empty() => {
+                            match agent.steer(thread_id, &line) {
+                                Ok(_) => {}
+                                Err(AgentError::SteeringClosed | AgentError::TurnNotActive(_)) => {
+                                    pending_input = Some(line);
+                                }
+                                Err(error) => eprintln!("\n[refinement not queued] {error}"),
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(error)) => {
+                            input_error = Some(error);
+                            abort_active_turn(agent, thread_id)?;
+                            break turn.await;
+                        }
+                        None => {
+                            exit = true;
+                            break turn.await;
+                        }
                     },
-                    Ok(TurnEvent::Idle) => { print!("\n> "); io::stdout().flush()?; }
-                    Ok(TurnEvent::Finished { .. }) | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => println!("\n[missed {count} events; durable history is in the thread store]"),
-                    _ => {}
                 }
             }
+        };
+        if let Some(error) = display_error.or(input_error) {
+            return Err(error.into());
         }
-        match turn.wait().await? {
-            TurnOutcome::Failed { error } => println!("\n[failed] {error}"),
-            TurnOutcome::Aborted { reason } => println!("\n[aborted] {reason}"),
-            _ => println!(),
+        display.finish_stream()?;
+        match outcome? {
+            TurnOutcome::Failed { error } => println!("[failed] {error}"),
+            TurnOutcome::Aborted { reason } => println!("[aborted] {reason}"),
+            TurnOutcome::Suspended { suspension } => {
+                println!(
+                    "[suspended] {}: {:?}; resume through the host API",
+                    suspension.id, suspension.kind
+                );
+                return Ok(());
+            }
+            _ => {}
         }
         if exit {
             return Ok(());
         }
-        // An indeterminate operation must be reconciled before new work starts.
-        if store.load(thread_id).await.is_ok_and(|thread| {
-            !canary_agent_kernel::ThreadProjection::from_thread(&thread)
-                .active_operations
-                .is_empty()
-        }) {
-            return Err(AgentError::TurnExecution(
-                "unfinished operations require recovery and host reconciliation".into(),
-            ));
+    }
+}
+
+fn abort_active_turn(agent: &Agent, thread_id: &str) -> Result<()> {
+    match agent.abort(thread_id) {
+        Err(AgentError::TurnNotActive(_)) => Ok(()),
+        result => result,
+    }
+}
+
+struct TurnDisplay<W> {
+    output: W,
+    streamed: bool,
+}
+
+impl<W: Write> TurnDisplay<W> {
+    fn new(output: W) -> Self {
+        Self {
+            output,
+            streamed: false,
         }
+    }
+
+    fn finish_stream(&mut self) -> io::Result<()> {
+        if std::mem::take(&mut self.streamed) {
+            writeln!(self.output)?;
+        }
+        Ok(())
+    }
+
+    fn render(&mut self, event: TurnStreamEvent) -> io::Result<()> {
+        match event {
+            TurnStreamEvent::Model(TurnModelEvent::RequestStarted { .. }) => {
+                self.finish_stream()?
+            }
+            TurnStreamEvent::Model(TurnModelEvent::AssistantDelta { text }) if !text.is_empty() => {
+                self.streamed = true;
+                write!(self.output, "{text}")?;
+                self.output.flush()?;
+            }
+            TurnStreamEvent::Model(TurnModelEvent::AssistantResponse { text, .. }) => {
+                if self.streamed {
+                    self.finish_stream()?;
+                } else if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    writeln!(self.output, "{text}")?;
+                }
+            }
+            TurnStreamEvent::State(TurnStateEvent::FunctionStarted { name, call_id }) => {
+                writeln!(self.output, "[started] {name}: {call_id}")?;
+            }
+            TurnStreamEvent::State(TurnStateEvent::FunctionCompleted { name, call_id }) => {
+                writeln!(self.output, "[completed] {name}: {call_id}")?;
+            }
+            TurnStreamEvent::State(TurnStateEvent::FunctionFailed { name, error, .. }) => {
+                writeln!(self.output, "[function failed] {name}: {error}")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_streamed_and_unstreamed_responses_once() {
+        let mut display = TurnDisplay::new(Vec::new());
+        for event in [
+            TurnModelEvent::RequestStarted { iteration: 0 },
+            TurnModelEvent::AssistantDelta {
+                text: "First".into(),
+            },
+            TurnModelEvent::AssistantDelta {
+                text: " response".into(),
+            },
+            TurnModelEvent::AssistantResponse {
+                text: Some("First response".into()),
+                function_calls: vec![],
+            },
+            TurnModelEvent::RequestStarted { iteration: 1 },
+            TurnModelEvent::AssistantResponse {
+                text: Some("Second response".into()),
+                function_calls: vec![],
+            },
+        ] {
+            display.render(TurnStreamEvent::Model(event)).unwrap();
+        }
+        assert_eq!(display.output, b"First response\nSecond response\n");
     }
 }

@@ -1,7 +1,9 @@
 use crate::environment::{EnvironmentEvent, EnvironmentObservation, EnvironmentSnapshot};
 use crate::error::Result;
-use canary_agent_kernel::{TokenUsage, ToolResult, TurnItemKind};
-use canary_agent_runtime::{Agent, ModelStreamEvent, TurnConfig, TurnEvent, TurnOutcome};
+use canary_agent_kernel::TokenUsage;
+use canary_agent_runtime::{
+    Agent, FunctionHookPhase, TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStreamEvent,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
@@ -87,81 +89,52 @@ impl RuntimeAgentPolicy {
 }
 
 impl RuntimeAgentPolicy {
-    /// Runs one evaluation interaction until the model explicitly calls end_turn.
+    /// Runs one evaluation interaction through the runtime's turn loop.
     pub async fn act_text(&self, input: String, metadata: Value) -> Result<AgentAction> {
-        let mut turn = self
-            .agent
-            .open_turn(&self.thread_id, input, metadata, TurnConfig::default())
-            .await?;
         let mut assistant_text = String::new();
         let mut events = Vec::new();
         let mut usage = TokenUsage::default();
-        let mut suspended = false;
-        loop {
-            match turn.next_event().await {
-                Ok(TurnEvent::ItemCommitted { item }) => match item.kind {
-                    TurnItemKind::ModelResponse {
-                        text,
-                        function_calls,
-                        ..
-                    } => {
-                        if let Some(text) = text.filter(|text| !text.is_empty()) {
-                            assistant_text = text.clone();
-                            events.push(AgentActionEvent::AssistantText { text });
-                        }
-                        if !function_calls.is_empty() {
-                            events.push(AgentActionEvent::FunctionCallsRequested {
-                                calls: serde_json::to_value(function_calls)?,
-                            });
-                        }
-                    }
-                    TurnItemKind::FunctionCallStarted { call_id, name, .. } => {
-                        events.push(AgentActionEvent::FunctionStarted { call_id, name })
-                    }
-                    TurnItemKind::ToolCompleted {
-                        call_id,
-                        name,
-                        result,
-                        ..
-                    }
-                    | TurnItemKind::ToolOutput {
-                        call_id,
-                        name,
-                        result,
-                    } => match result {
-                        ToolResult::Success { .. } => {
-                            events.push(AgentActionEvent::FunctionCompleted { call_id, name })
-                        }
-                        ToolResult::Error { error } => {
-                            events.push(AgentActionEvent::FunctionFailed {
-                                call_id,
-                                name,
-                                error,
-                            })
-                        }
-                        ToolResult::Aborted { reason } => {
-                            events.push(AgentActionEvent::FunctionFailed {
-                                call_id,
-                                name,
-                                error: reason,
-                            })
-                        }
-                    },
-                    TurnItemKind::ToolSuspended { .. } | TurnItemKind::ToolIndeterminate { .. } => {
-                        suspended = true;
-                        turn.handle().abort();
-                    }
-                    _ => {}
-                },
-                Ok(TurnEvent::Model {
-                    event: ModelStreamEvent::TokenUsage { usage: delta },
+        let mut serialization_error = None;
+        let outcome = self
+            .agent
+            .run_turn(&self.thread_id, input, metadata, |event| match event {
+                TurnStreamEvent::Model(TurnModelEvent::AssistantResponse {
+                    text: Some(text),
                     ..
-                }) => usage.add_assign(delta),
-                Ok(TurnEvent::Hook { event: hook }) => {
+                }) if !text.is_empty() => {
+                    assistant_text = text.clone();
+                    events.push(AgentActionEvent::AssistantText { text });
+                }
+                TurnStreamEvent::State(TurnStateEvent::FunctionCallsRequested { calls }) => {
+                    match serde_json::to_value(calls) {
+                        Ok(calls) => {
+                            events.push(AgentActionEvent::FunctionCallsRequested { calls })
+                        }
+                        Err(error) => serialization_error = Some(error),
+                    }
+                }
+                TurnStreamEvent::State(TurnStateEvent::FunctionStarted { call_id, name }) => {
+                    events.push(AgentActionEvent::FunctionStarted { call_id, name });
+                }
+                TurnStreamEvent::State(TurnStateEvent::FunctionCompleted { call_id, name }) => {
+                    events.push(AgentActionEvent::FunctionCompleted { call_id, name });
+                }
+                TurnStreamEvent::State(TurnStateEvent::FunctionFailed {
+                    call_id,
+                    name,
+                    error,
+                }) => {
+                    events.push(AgentActionEvent::FunctionFailed {
+                        call_id,
+                        name,
+                        error,
+                    });
+                }
+                TurnStreamEvent::FunctionHook(hook) => {
                     events.push(AgentActionEvent::FunctionHook {
                         phase: match hook.phase {
-                            canary_agent_runtime::FunctionHookPhase::BeforeCall => "before_call",
-                            canary_agent_runtime::FunctionHookPhase::AfterCall => "after_call",
+                            FunctionHookPhase::BeforeCall => "before_call",
+                            FunctionHookPhase::AfterCall => "after_call",
                         }
                         .into(),
                         call_id: hook.call_id,
@@ -169,30 +142,24 @@ impl RuntimeAgentPolicy {
                         hook_fqn: hook.hook_fqn,
                         message: hook.message,
                         metadata: hook.metadata,
-                    });
+                    })
                 }
-                Ok(TurnEvent::Suspended { .. }) => {
-                    suspended = true;
-                    turn.handle().abort();
-                }
-                Ok(TurnEvent::Finished { .. }) => break,
-                Err(error) => {
-                    return Err(crate::error::EvalError::Role(format!(
-                        "evaluation event stream failed: {error}"
-                    )));
+                TurnStreamEvent::State(TurnStateEvent::TurnTokenUsage { usage: total }) => {
+                    usage = total;
                 }
                 _ => {}
-            }
+            })
+            .await?;
+        if let Some(error) = serialization_error {
+            return Err(error.into());
         }
-        let outcome = turn.wait().await?;
-        let status = if suspended {
-            AgentActionStatus::Suspended
-        } else {
-            match outcome {
-                TurnOutcome::Completed => AgentActionStatus::Completed,
-                TurnOutcome::Failed { .. } => AgentActionStatus::Failed,
-                TurnOutcome::Aborted { .. } => AgentActionStatus::Aborted,
+        let status = match outcome {
+            TurnOutcome::CompletedWithoutMessage | TurnOutcome::AssistantMessage { .. } => {
+                AgentActionStatus::Completed
             }
+            TurnOutcome::Suspended { .. } => AgentActionStatus::Suspended,
+            TurnOutcome::Failed { .. } => AgentActionStatus::Failed,
+            TurnOutcome::Aborted { .. } => AgentActionStatus::Aborted,
         };
         events.push(AgentActionEvent::TokenUsage {
             usage: serde_json::to_value(usage)?,

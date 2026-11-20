@@ -1,5 +1,8 @@
 # Bidirectional Model Sessions
 
+> Historical design: the bidirectional API and realtime example described here
+> are no longer part of the workspace.
+
 Canary has one turn runtime with two model interaction paths. Request-based
 clients use `stream_complete`; bidirectional clients open a persistent session.
 Both share the journal, tool execution, hooks, limits, cancellation, recovery,
@@ -42,9 +45,8 @@ call. The bidirectional transport does not require Chat Completions envelopes.
 
 `canary-agent-openai` provides request-based Chat Completions and Responses adapters,
 not a realtime WebSocket adapter.
-`examples/voice` owns the Qwen-specific adapter and official Python SDK worker,
-along with microphone capture, resampling, and playback. Qwen protocol details
-are not part of `canary-agent-openai`.
+The former voice example owned its provider adapter, microphone capture,
+resampling, and playback. Provider protocol details stayed out of the SDK.
 
 ## Application Contract
 
