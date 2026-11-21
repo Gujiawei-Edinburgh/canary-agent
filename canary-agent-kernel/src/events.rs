@@ -268,6 +268,11 @@ pub enum TurnItemKind {
         text: String,
         response_to: Option<String>,
     },
+    ExternalEvent {
+        source: String,
+        name: String,
+        payload: Value,
+    },
     ModelResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuation: Option<crate::model::ModelContinuation>,

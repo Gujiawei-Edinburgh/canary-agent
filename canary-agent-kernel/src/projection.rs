@@ -216,6 +216,7 @@ impl ThreadProjection {
                             projection.pending_suspension = None;
                         }
                     }
+                    TurnItemKind::ExternalEvent { .. } => projection.push_runtime_event(&item.kind),
                     TurnItemKind::ModelResponse {
                         continuation,
                         text,

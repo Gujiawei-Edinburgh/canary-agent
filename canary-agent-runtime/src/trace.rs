@@ -21,6 +21,11 @@ pub enum TraceEventKind {
         text: String,
         response_to: Option<String>,
     },
+    ExternalEvent {
+        source: String,
+        name: String,
+        payload: Value,
+    },
     ModelResponse {
         text: Option<String>,
         function_calls: Vec<ModelFunctionCall>,

@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 /// Local queue acceptance, not durable recording or model consumption.
 /// Pending input is in memory; it is not recoverable after a process crash.
@@ -52,6 +52,7 @@ struct State {
 #[derive(Clone)]
 pub(crate) struct InputQueue {
     state: Arc<Mutex<State>>,
+    ready: Arc<Notify>,
     capacity: usize,
 }
 
@@ -62,6 +63,7 @@ impl InputQueue {
                 accepting: true,
                 pending: VecDeque::new(),
             })),
+            ready: Arc::new(Notify::new()),
             capacity,
         }
     }
@@ -92,7 +94,23 @@ impl InputQueue {
             recorded: receiver,
         };
         state.pending.push_back(PendingInput { item, recorded });
+        self.ready.notify_one();
         Ok(receipt)
+    }
+
+    pub fn has_pending(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AgentError::SessionCoordinator("steering queue poisoned".into()))?;
+        Ok(!state.pending.is_empty())
+    }
+
+    pub async fn wait_pending(&self) -> Result<()> {
+        while !self.has_pending()? {
+            self.ready.notified().await;
+        }
+        Ok(())
     }
 
     pub fn drain(&self) -> Result<Vec<PendingInput>> {

@@ -1,6 +1,7 @@
 pub mod agent_loop;
 pub mod context;
 pub mod error;
+pub mod events;
 pub mod functions;
 pub mod metrics;
 pub mod model;
@@ -14,11 +15,13 @@ pub use agent_loop::{
     FunctionCallHookResult, FunctionHookEvent, FunctionHookPhase, TurnAbortHandle, TurnAbortSignal,
     TurnExecutionLimits, TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStreamEvent,
 };
+pub use canary_agent_revision::AgentMode;
 pub use context::{
     ApproximateTokenEstimator, CompactingContextBuilder, CompactionInput, ContextBuildInput,
     ContextBuildOutput, ContextBuilder, ContextCompactor, OversizedGroupPolicy, TokenEstimator,
 };
 pub use error::{AgentError, Result};
+pub use events::{AgentEvent, AgentEventSource};
 pub use functions::{
     AgentFunction, DiscardResolver, FunctionContext, FunctionDescriptor, FunctionExecution,
     FunctionLimits, FunctionOutputResolver, FunctionRecoveryPolicy, FunctionRegistry,

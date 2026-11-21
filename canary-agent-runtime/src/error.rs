@@ -42,6 +42,9 @@ pub enum AgentError {
         suspension_id: String,
     },
 
+    #[error("thread {thread_id} has an unfinished turn {turn_id}; recover it before starting a new turn")]
+    UnrecoveredTurn { thread_id: String, turn_id: String },
+
     #[error("thread has no active turn: {0}")]
     TurnNotActive(String),
 

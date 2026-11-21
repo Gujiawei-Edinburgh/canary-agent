@@ -95,6 +95,12 @@ The runtime records refinements at the next iteration boundary without cancellin
 inference or tools. A text response completes the turn when no input is queued.
 Use `Agent::abort` for explicit cancellation. See [steering](canary-agent-runtime/doc/steering.md).
 
+For an always-on agent, set `AgentConfig::mode` to `AgentMode::Proactive`
+and drive it with `Agent::run_events`. The host supplies the event source, such
+as a bounded channel fed by user input and timers. The first ready event opens
+a turn. When the model has no more work, the same turn waits for the next
+event. Reactive mode is the default. See [event driver](canary-agent-runtime/doc/event-driver.md).
+
 Use `Agent::recover_turn` to recover a turn left running after a crash. Started
 idempotent calls can retry automatically; other uncertain calls suspend for
 host reconciliation. Use `Agent::resume_suspended_turn` after resolving the

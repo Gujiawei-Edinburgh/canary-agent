@@ -1,5 +1,6 @@
 use crate::context::{CompactingContextBuilder, ContextBuildInput, ContextBuilder};
 use crate::error::{AgentError, Result};
+use crate::events::{AgentEvent, AgentEventSource};
 use crate::functions::{
     FunctionContext, FunctionExecution, FunctionRecoveryPolicy, FunctionRegistry,
     SuspensionResolution,
@@ -22,8 +23,8 @@ use canary_agent_kernel::events::{
 use canary_agent_kernel::projection::ThreadProjection;
 use canary_agent_kernel::RevisionToken;
 use canary_agent_revision::{
-    AgentBuildRef, AgentId, AgentSpec, ModelSpec, PromptSpec, RuntimePolicySpec, ToolInterfaceSpec,
-    ToolSpec,
+    AgentBuildRef, AgentId, AgentMode, AgentSpec, ModelSpec, PromptSpec, RuntimePolicySpec,
+    ToolInterfaceSpec, ToolSpec,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -38,8 +39,13 @@ use tokio::sync::watch;
 #[path = "agent_loop/steering_tests.rs"]
 mod steering_tests;
 
+#[cfg(test)]
+#[path = "agent_loop/event_tests.rs"]
+mod event_tests;
+
 #[derive(Clone)]
 pub struct AgentConfig {
+    pub mode: AgentMode,
     /// Accept a completed model response with no text or function calls as success.
     pub allow_empty_response: bool,
     pub agent_id: String,
@@ -65,6 +71,7 @@ impl Default for TurnExecutionLimits {
 impl std::fmt::Debug for AgentConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentConfig")
+            .field("mode", &self.mode)
             .field("allow_empty_response", &self.allow_empty_response)
             .field("agent_id", &self.agent_id)
             .field("turn_execution_limits", &self.turn_execution_limits)
@@ -76,6 +83,7 @@ impl std::fmt::Debug for AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            mode: AgentMode::Reactive,
             agent_id: "agent".to_string(),
             allow_empty_response: false,
             turn_execution_limits: TurnExecutionLimits::default(),
@@ -111,6 +119,7 @@ pub enum TurnStateEvent {
         thread_id: String,
         turn_id: TurnId,
     },
+    WaitingForInput,
     FunctionCallsRequested {
         calls: Vec<crate::model::ModelFunctionCall>,
     },
@@ -285,10 +294,69 @@ struct ActiveTurnGuard {
     input: InputQueue,
 }
 
-#[derive(Default)]
-struct InitialInput {
-    text: Option<String>,
-    metadata: Option<Value>,
+enum TurnStart<'a> {
+    Ready(AgentEvent),
+    Wait(&'a mut dyn AgentEventSource),
+}
+
+struct InitialInput<'a> {
+    event: AgentEvent,
+    metadata: Value,
+    source: Option<&'a mut dyn AgentEventSource>,
+}
+
+enum TurnWake {
+    Steering,
+    Event(AgentEvent),
+    SourceClosed,
+}
+
+async fn wait_for_work(source: &mut dyn AgentEventSource, queue: &InputQueue) -> Result<TurnWake> {
+    tokio::select! {
+        biased;
+        ready = queue.wait_pending() => ready.map(|()| TurnWake::Steering),
+        event = source.wait() => event.map(|event| match event {
+            Some(event) => TurnWake::Event(event),
+            None => TurnWake::SourceClosed,
+        }),
+    }
+}
+
+fn event_fact(event: AgentEvent) -> (TurnItem, TraceEventKind) {
+    match event {
+        AgentEvent::User { text } => (
+            TurnItem::new(
+                TurnItemSource::User,
+                TurnItemKind::UserInput {
+                    text: text.clone(),
+                    response_to: None,
+                },
+            ),
+            TraceEventKind::UserInput {
+                text,
+                response_to: None,
+            },
+        ),
+        AgentEvent::External {
+            source,
+            name,
+            payload,
+        } => (
+            TurnItem::new(
+                TurnItemSource::Runtime,
+                TurnItemKind::ExternalEvent {
+                    source: source.clone(),
+                    name: name.clone(),
+                    payload: payload.clone(),
+                },
+            ),
+            TraceEventKind::ExternalEvent {
+                source,
+                name,
+                payload,
+            },
+        ),
+    }
 }
 
 impl Drop for ActiveTurnGuard {
@@ -426,6 +494,7 @@ impl Agent {
             },
             tools,
             runtime: RuntimePolicySpec {
+                mode: self.config.mode,
                 allow_empty_response: self.config.allow_empty_response,
                 context_builder: self.context_builder.descriptor(),
                 hooks: self
@@ -529,8 +598,8 @@ impl Agent {
         self.metrics_recorder.record(metric);
     }
 
-    /// Starts a turn and applies `metadata` when the thread does not exist yet.
-    /// Existing thread metadata is preserved.
+    /// Runs one user turn immediately without waiting on an event source.
+    /// In either mode, `metadata` only initializes newly created threads.
     pub async fn run_turn<'a, F>(
         &self,
         thread_id: &str,
@@ -541,20 +610,60 @@ impl Agent {
     where
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
-        let active_turn = self.register_active_turn(thread_id)?;
-        let lease = self.session_coordinator.acquire(thread_id).await?;
-        self.run_turn_internal(
+        self.run_input_turn(
             thread_id,
-            InitialInput {
-                text: Some(user_text.into()),
-                metadata: Some(metadata),
-            },
-            &active_turn,
+            TurnStart::Ready(AgentEvent::User {
+                text: user_text.into(),
+            }),
+            metadata,
             on_event,
-            0,
-            &lease,
         )
         .await
+    }
+
+    /// Waits for readiness, then handles events in one turn on `thread_id`.
+    /// In proactive mode the turn stays open while waiting for more input.
+    /// In reactive mode only the first source event is used.
+    /// If the source closes before any event, no turn is created.
+    pub async fn run_events(
+        &self,
+        thread_id: &str,
+        metadata: Value,
+        source: &mut dyn AgentEventSource,
+        on_event: impl FnMut(TurnStreamEvent) + Send,
+    ) -> Result<TurnOutcome> {
+        self.run_input_turn(thread_id, TurnStart::Wait(source), metadata, on_event)
+            .await
+    }
+
+    async fn run_input_turn(
+        &self,
+        thread_id: &str,
+        start: TurnStart<'_>,
+        metadata: Value,
+        on_event: impl FnMut(TurnStreamEvent) + Send,
+    ) -> Result<TurnOutcome> {
+        let (event, source) = match start {
+            TurnStart::Ready(event) => (event, None),
+            TurnStart::Wait(source) => {
+                let Some(event) = source.wait().await? else {
+                    return Ok(TurnOutcome::CompletedWithoutMessage);
+                };
+                (
+                    event,
+                    (self.config.mode == AgentMode::Proactive).then_some(source),
+                )
+            }
+        };
+        let active_turn = self.register_active_turn(thread_id)?;
+        let lease = self.session_coordinator.acquire(thread_id).await?;
+        let input = InitialInput {
+            event,
+            metadata,
+            source,
+        };
+        self.run_turn_internal(thread_id, Some(input), &active_turn, on_event, 0, &lease)
+            .await
     }
 
     /// Recover a turn left running by a previous process after a crash.
@@ -569,15 +678,8 @@ impl Agent {
     {
         let active_turn = self.register_active_turn(thread_id)?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
-        self.run_turn_internal(
-            thread_id,
-            InitialInput::default(),
-            &active_turn,
-            on_event,
-            0,
-            &lease,
-        )
-        .await
+        self.run_turn_internal(thread_id, None, &active_turn, on_event, 0, &lease)
+            .await
     }
 
     /// Resume the existing turn associated with a suspension.
@@ -835,14 +937,7 @@ impl Agent {
         }
         if should_continue {
             return self
-                .run_turn_internal(
-                    thread_id,
-                    InitialInput::default(),
-                    &active_turn,
-                    on_event,
-                    1,
-                    &lease,
-                )
+                .run_turn_internal(thread_id, None, &active_turn, on_event, 1, &lease)
                 .await;
         }
         Ok(TurnOutcome::Failed {
@@ -853,7 +948,7 @@ impl Agent {
     async fn run_turn_internal<'a, F>(
         &self,
         thread_id: &str,
-        initial: InitialInput,
+        initial: Option<InitialInput<'_>>,
         active_turn: &ActiveTurnGuard,
         mut on_event: F,
         mut trace_sequence: u64,
@@ -863,10 +958,6 @@ impl Agent {
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
         tracing::debug!(thread_id, "turn started with session lease");
-        let InitialInput {
-            text: user_text,
-            metadata: initial_metadata,
-        } = initial;
         let mut abort_signal = active_turn.signal.clone();
         let turn_started = Instant::now();
 
@@ -874,64 +965,54 @@ impl Agent {
             Ok(thread) => thread,
             Err(AgentError::ThreadNotFound(_)) => {
                 let mut thread = Thread::new(thread_id);
-                if let Some(metadata) = initial_metadata {
-                    thread.metadata = metadata;
+                if let Some(initial) = initial.as_ref() {
+                    thread.metadata = initial.metadata.clone();
                 }
                 thread
             }
             Err(error) => return Err(error),
         };
-        let recovering = user_text.is_none();
-        let (turn_id, trace_user_text) = if let Some(user_text) = user_text {
-            if let Some(pending) = ThreadProjection::from_thread(&thread).pending_suspension {
-                return Err(AgentError::SuspendedTurn {
+        let projection = ThreadProjection::from_thread(&thread);
+        if let Some(pending) = projection.pending_suspension {
+            return Err(AgentError::SuspendedTurn {
+                thread_id: thread_id.to_string(),
+                suspension_id: pending.suspension.id,
+            });
+        }
+        let recovering = initial.is_none();
+        let (turn_id, mut event_source) = if let Some(initial) = initial {
+            if let Some(turn_id) = projection.active_turn_id {
+                return Err(AgentError::UnrecoveredTurn {
                     thread_id: thread_id.to_string(),
-                    suspension_id: pending.suspension.id,
+                    turn_id,
                 });
             }
+            let (item, trace) = event_fact(initial.event);
             let mut turn = Turn::new();
             let turn_id = turn.id.clone();
-            turn.push_item(TurnItem::new(
-                TurnItemSource::User,
-                TurnItemKind::UserInput {
-                    text: user_text.clone(),
-                    response_to: None,
-                },
-            ));
+            turn.push_item(item);
             thread.turns.push(turn);
             thread = self.commit_thread(thread, lease.fence()).await?;
-            (turn_id, Some(user_text))
+            self.record_trace(&mut trace_sequence, thread_id, &turn_id, trace);
+            (turn_id, initial.source)
         } else {
-            let projection = ThreadProjection::from_thread(&thread);
-            if let Some(pending) = projection.pending_suspension {
-                return Err(AgentError::SuspendedTurn {
-                    thread_id: thread_id.to_string(),
-                    suspension_id: pending.suspension.id,
-                });
-            }
             let turn_id = projection
                 .active_turn_id
                 .ok_or_else(|| AgentError::TurnNotFound(thread_id.to_string()))?;
             (turn_id, None)
         };
         tracing::info!(thread_id, turn_id, "turn started");
-        if let Some(trace_user_text) = trace_user_text {
-            self.record_trace(
-                &mut trace_sequence,
-                thread_id,
-                &turn_id,
-                TraceEventKind::UserInput {
-                    text: trace_user_text,
-                    response_to: None,
-                },
-            );
-        }
         on_event(TurnStreamEvent::State(TurnStateEvent::TurnStarted {
             thread_id: thread_id.to_string(),
             turn_id: turn_id.clone(),
         }));
         let mut turn_token_usage = TokenUsage::default();
-        let mut function_call_count = 0;
+        let mut pending_token_usage = TokenUsage::default();
+        let mut total_function_calls = 0usize;
+        let mut iteration = 0usize;
+        let mut activation_iterations = 0;
+        let mut activation_function_calls = 0;
+        let mut wait_for_input = false;
         let limits = self.config.turn_execution_limits;
 
         let outcome = 'turn_loop: {
@@ -950,11 +1031,57 @@ impl Agent {
                     break 'turn_loop outcome;
                 }
             }
-            for iteration in 0..limits.max_model_iterations {
+            loop {
+                if let Some(source) = event_source.as_deref_mut().filter(|_| wait_for_input) {
+                    on_event(TurnStreamEvent::State(TurnStateEvent::WaitingForInput));
+                    let wake = self
+                        .await_step_or_abort(
+                            wait_for_work(source, &active_turn.input),
+                            &mut abort_signal,
+                            &mut thread,
+                            thread_id,
+                            &turn_id,
+                            "event readiness",
+                        )
+                        .await?;
+                    match wake {
+                        None => {
+                            break 'turn_loop TurnOutcome::Aborted {
+                                reason: "turn aborted by caller".into(),
+                            }
+                        }
+                        Some(Err(error)) => {
+                            let error = error.to_string();
+                            self.fail_turn(&mut thread, &turn_id, error.clone())?;
+                            break 'turn_loop TurnOutcome::Failed { error };
+                        }
+                        Some(Ok(TurnWake::SourceClosed)) => {
+                            active_turn.input.close("event source closed");
+                            Self::set_turn_status(&mut thread, &turn_id, TurnStatus::Completed)?;
+                            break 'turn_loop TurnOutcome::CompletedWithoutMessage;
+                        }
+                        Some(Ok(TurnWake::Steering)) => {}
+                        Some(Ok(TurnWake::Event(event))) => {
+                            let (item, trace) = event_fact(event);
+                            Self::push_turn_items(&mut thread, &turn_id, vec![item])?;
+                            thread = self.commit_thread(thread, lease.fence()).await?;
+                            self.record_trace(&mut trace_sequence, thread_id, &turn_id, trace);
+                        }
+                    }
+                    wait_for_input = false;
+                    activation_iterations = 0;
+                    activation_function_calls = 0;
+                }
                 if abort_signal.is_cancelled() {
                     let reason = "turn aborted by caller".to_string();
                     self.abort_turn(&mut thread, &turn_id, reason.clone())?;
                     break 'turn_loop TurnOutcome::Aborted { reason };
+                }
+                if activation_iterations >= limits.max_model_iterations {
+                    let error = AgentError::MaxIterations(limits.max_model_iterations).to_string();
+                    tracing::warn!(error, "turn exceeded max iterations");
+                    self.fail_turn(&mut thread, &turn_id, error.clone())?;
+                    break 'turn_loop TurnOutcome::Failed { error };
                 }
                 self.record_steering_inputs(
                     &active_turn.input,
@@ -977,6 +1104,8 @@ impl Agent {
                 on_event(TurnStreamEvent::Model(TurnModelEvent::RequestStarted {
                     iteration,
                 }));
+                iteration = iteration.saturating_add(1);
+                activation_iterations += 1;
                 let model_started = Instant::now();
                 let mut first_token_recorded = false;
                 let mut first_output = None;
@@ -1007,6 +1136,7 @@ impl Agent {
                     ModelStreamEvent::TokenUsage { usage } => {
                         request_output_tokens = usage.output_tokens;
                         turn_token_usage.add_assign(usage);
+                        pending_token_usage.add_assign(usage);
                     }
                 };
                 let model_call = self
@@ -1105,8 +1235,15 @@ impl Agent {
                             )],
                         )?;
                         if function_calls.is_empty() {
+                            let proactive = event_source.is_some();
+                            if proactive {
+                                Self::apply_turn_token_usage(
+                                    &mut thread,
+                                    std::mem::take(&mut pending_token_usage),
+                                );
+                            }
                             let text = text.unwrap_or_default();
-                            let complete = active_turn.input.seal_if_empty()?;
+                            let complete = !proactive && active_turn.input.seal_if_empty()?;
                             if complete {
                                 Self::set_turn_status(
                                     &mut thread,
@@ -1121,6 +1258,9 @@ impl Agent {
                                 &session.active_turn_id,
                                 trace_model_response,
                             );
+                            if proactive {
+                                wait_for_input = !active_turn.input.has_pending()?;
+                            }
                             if !complete {
                                 continue;
                             }
@@ -1153,9 +1293,11 @@ impl Agent {
 
                         let remaining_function_calls = limits
                             .max_function_calls
-                            .saturating_sub(function_call_count);
+                            .saturating_sub(activation_function_calls);
                         let admitted_call_count = calls.len().min(remaining_function_calls);
-                        function_call_count += admitted_call_count;
+                        activation_function_calls += admitted_call_count;
+                        total_function_calls =
+                            total_function_calls.saturating_add(admitted_call_count);
 
                         for (call_index, call) in calls.iter().take(admitted_call_count).enumerate()
                         {
@@ -1631,14 +1773,9 @@ impl Agent {
                     }
                 }
             }
-
-            let error = AgentError::MaxIterations(limits.max_model_iterations).to_string();
-            tracing::warn!(error, "turn exceeded max iterations");
-            self.fail_turn(&mut thread, &turn_id, error.clone())?;
-            break 'turn_loop TurnOutcome::Failed { error };
         };
 
-        Self::apply_turn_token_usage(&mut thread, turn_token_usage);
+        Self::apply_turn_token_usage(&mut thread, pending_token_usage);
         self.record_metric(RuntimeMetric::TokenUsage {
             input_tokens: turn_token_usage.input_tokens,
             cached_input_tokens: turn_token_usage.cached_input_tokens,
@@ -1664,7 +1801,7 @@ impl Agent {
                 TurnOutcome::Aborted { .. } => MetricStatus::Aborted,
             },
             duration: turn_started.elapsed(),
-            function_calls: function_call_count,
+            function_calls: total_function_calls,
         });
         self.record_trace(
             &mut trace_sequence,
@@ -2265,8 +2402,8 @@ mod tests {
     use std::time::Duration;
 
     #[derive(Default)]
-    struct RecordingTraceCollector {
-        events: Mutex<Vec<TraceEvent>>,
+    pub(super) struct RecordingTraceCollector {
+        pub(super) events: Mutex<Vec<TraceEvent>>,
     }
 
     impl TraceCollector for RecordingTraceCollector {
@@ -2374,13 +2511,13 @@ mod tests {
         }
     }
 
-    struct MockModel {
+    pub(super) struct MockModel {
         responses: Mutex<VecDeque<ModelResponse>>,
-        requests: Mutex<Vec<ModelRequest>>,
+        pub(super) requests: Mutex<Vec<ModelRequest>>,
     }
 
     impl MockModel {
-        fn new(responses: Vec<ModelResponse>) -> Self {
+        pub(super) fn new(responses: Vec<ModelResponse>) -> Self {
             Self {
                 responses: Mutex::new(VecDeque::from(responses)),
                 requests: Mutex::new(Vec::new()),
@@ -2431,7 +2568,7 @@ mod tests {
         }
     }
 
-    fn agent_with(store: Arc<dyn ThreadStore>, responses: Vec<ModelResponse>) -> Agent {
+    pub(super) fn agent_with(store: Arc<dyn ThreadStore>, responses: Vec<ModelResponse>) -> Agent {
         Agent::new(
             AgentConfig::default(),
             store,
