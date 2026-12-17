@@ -2,6 +2,7 @@ pub mod agent_loop;
 pub mod context;
 pub mod error;
 pub mod events;
+mod execution;
 pub mod functions;
 pub mod metrics;
 pub mod model;

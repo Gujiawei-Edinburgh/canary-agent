@@ -1,6 +1,7 @@
 use crate::context::{CompactingContextBuilder, ContextBuildInput, ContextBuilder};
 use crate::error::{AgentError, Result};
 use crate::events::{AgentEvent, AgentEventSource};
+use crate::execution::ExecutionCore;
 use crate::functions::{
     FunctionContext, FunctionExecution, FunctionRecoveryPolicy, FunctionRegistry,
     SuspensionResolution,
@@ -9,7 +10,9 @@ use crate::metrics::{
     FunctionCallOutcome, FunctionCallSkipReason, MetricStatus, MetricsRecorder,
     NoopMetricsRecorder, RuntimeMetric,
 };
-use crate::model::{ModelClient, ModelFunctionCall, ModelRequest, ModelResponse, ModelStreamEvent};
+use crate::model::{ModelClient, ModelFunctionCall, ModelRequest};
+#[cfg(test)]
+use crate::model::{ModelResponse, ModelStreamEvent};
 use crate::session::{SessionCoordinator, SessionLease};
 use crate::steering::{InputQueue, SteeringReceipt};
 use crate::store::{ThreadContextCache, ThreadStore};
@@ -34,6 +37,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::watch;
+
+mod request_driver;
+use request_driver::RequestDriver;
+
+#[derive(Default)]
+struct TurnStats {
+    token_usage: TokenUsage,
+    pending_token_usage: TokenUsage,
+    function_calls: usize,
+}
 
 #[cfg(test)]
 #[path = "agent_loop/steering_tests.rs"]
@@ -273,13 +286,6 @@ pub trait FunctionCallHook: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone)]
-struct Session {
-    _thread_id: String,
-    active_turn_id: TurnId,
-    projection: ThreadProjection,
-}
-
 struct ActiveTurn {
     id: u64,
     handle: TurnAbortHandle,
@@ -312,14 +318,17 @@ enum TurnWake {
 }
 
 async fn wait_for_work(source: &mut dyn AgentEventSource, queue: &InputQueue) -> Result<TurnWake> {
-    tokio::select! {
-        biased;
-        ready = queue.wait_pending() => ready.map(|()| TurnWake::Steering),
-        event = source.wait() => event.map(|event| match event {
+    // Steering wins a tie without consuming an external event. Both waits
+    // are cancel-safe when the enclosing turn is aborted.
+    let mut core = ExecutionCore::new();
+    core.register(async { queue.wait_pending().await.map(|()| TurnWake::Steering) });
+    core.register(async {
+        source.wait().await.map(|event| match event {
             Some(event) => TurnWake::Event(event),
             None => TurnWake::SourceClosed,
-        }),
-    }
+        })
+    });
+    core.wait().await.expect("registered steering and source")
 }
 
 fn event_fact(event: AgentEvent) -> (TurnItem, TraceEventKind) {
@@ -370,16 +379,6 @@ impl Drop for ActiveTurnGuard {
             {
                 active.remove(&self.thread_id);
             }
-        }
-    }
-}
-
-impl Session {
-    fn from_thread(thread: &Thread, active_turn_id: TurnId) -> Self {
-        Self {
-            _thread_id: thread.id.clone(),
-            active_turn_id,
-            projection: ThreadProjection::from_thread(thread),
         }
     }
 }
@@ -958,7 +957,6 @@ impl Agent {
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
         tracing::debug!(thread_id, "turn started with session lease");
-        let mut abort_signal = active_turn.signal.clone();
         let turn_started = Instant::now();
 
         let mut thread = match self.store.load(thread_id).await {
@@ -980,7 +978,7 @@ impl Agent {
             });
         }
         let recovering = initial.is_none();
-        let (turn_id, mut event_source) = if let Some(initial) = initial {
+        let (turn_id, event_source) = if let Some(initial) = initial {
             if let Some(turn_id) = projection.active_turn_id {
                 return Err(AgentError::UnrecoveredTurn {
                     thread_id: thread_id.to_string(),
@@ -1006,775 +1004,43 @@ impl Agent {
             thread_id: thread_id.to_string(),
             turn_id: turn_id.clone(),
         }));
-        let mut turn_token_usage = TokenUsage::default();
-        let mut pending_token_usage = TokenUsage::default();
-        let mut total_function_calls = 0usize;
-        let mut iteration = 0usize;
-        let mut activation_iterations = 0;
-        let mut activation_function_calls = 0;
-        let mut wait_for_input = false;
-        let limits = self.config.turn_execution_limits;
 
-        let outcome = 'turn_loop: {
-            if recovering {
-                if let Some(outcome) = self
-                    .recover_pending_function_calls(
-                        &mut thread,
-                        &turn_id,
-                        &mut abort_signal,
-                        lease,
-                        &mut on_event,
-                        &mut trace_sequence,
-                    )
-                    .await?
-                {
-                    break 'turn_loop outcome;
-                }
-            }
-            loop {
-                if let Some(source) = event_source.as_deref_mut().filter(|_| wait_for_input) {
-                    on_event(TurnStreamEvent::State(TurnStateEvent::WaitingForInput));
-                    let wake = self
-                        .await_step_or_abort(
-                            wait_for_work(source, &active_turn.input),
-                            &mut abort_signal,
-                            &mut thread,
-                            thread_id,
-                            &turn_id,
-                            "event readiness",
-                        )
-                        .await?;
-                    match wake {
-                        None => {
-                            break 'turn_loop TurnOutcome::Aborted {
-                                reason: "turn aborted by caller".into(),
-                            }
-                        }
-                        Some(Err(error)) => {
-                            let error = error.to_string();
-                            self.fail_turn(&mut thread, &turn_id, error.clone())?;
-                            break 'turn_loop TurnOutcome::Failed { error };
-                        }
-                        Some(Ok(TurnWake::SourceClosed)) => {
-                            active_turn.input.close("event source closed");
-                            Self::set_turn_status(&mut thread, &turn_id, TurnStatus::Completed)?;
-                            break 'turn_loop TurnOutcome::CompletedWithoutMessage;
-                        }
-                        Some(Ok(TurnWake::Steering)) => {}
-                        Some(Ok(TurnWake::Event(event))) => {
-                            let (item, trace) = event_fact(event);
-                            Self::push_turn_items(&mut thread, &turn_id, vec![item])?;
-                            thread = self.commit_thread(thread, lease.fence()).await?;
-                            self.record_trace(&mut trace_sequence, thread_id, &turn_id, trace);
-                        }
-                    }
-                    wait_for_input = false;
-                    activation_iterations = 0;
-                    activation_function_calls = 0;
-                }
-                if abort_signal.is_cancelled() {
-                    let reason = "turn aborted by caller".to_string();
-                    self.abort_turn(&mut thread, &turn_id, reason.clone())?;
-                    break 'turn_loop TurnOutcome::Aborted { reason };
-                }
-                if activation_iterations >= limits.max_model_iterations {
-                    let error = AgentError::MaxIterations(limits.max_model_iterations).to_string();
-                    tracing::warn!(error, "turn exceeded max iterations");
-                    self.fail_turn(&mut thread, &turn_id, error.clone())?;
-                    break 'turn_loop TurnOutcome::Failed { error };
-                }
-                self.record_steering_inputs(
-                    &active_turn.input,
-                    &mut thread,
-                    &turn_id,
+        let mut stats = TurnStats::default();
+        let recovered = if recovering {
+            let mut abort_signal = active_turn.signal.clone();
+            self.recover_pending_function_calls(
+                &mut thread,
+                &turn_id,
+                &mut abort_signal,
+                lease,
+                &mut on_event,
+                &mut trace_sequence,
+            )
+            .await?
+        } else {
+            None
+        };
+        let (mut thread, outcome) = match recovered {
+            Some(outcome) => (thread, outcome),
+            None => {
+                RequestDriver::new(
+                    self,
+                    active_turn,
                     lease,
+                    &turn_id,
+                    &mut on_event,
                     &mut trace_sequence,
+                    &mut stats,
                 )
-                .await?;
-                let session = Session::from_thread(&thread, turn_id.clone());
-                let cached_context = self.store.load_context_cache(thread_id).await?;
-                let request = self
-                    .model_request_from_projection(
-                        thread_id,
-                        &thread.revision,
-                        session.projection.clone(),
-                        cached_context.as_ref(),
-                    )
-                    .await?;
-                on_event(TurnStreamEvent::Model(TurnModelEvent::RequestStarted {
-                    iteration,
-                }));
-                iteration = iteration.saturating_add(1);
-                activation_iterations += 1;
-                let model_started = Instant::now();
-                let mut first_token_recorded = false;
-                let mut first_output = None;
-                let mut last_output = None;
-                let mut request_output_tokens = 0;
-                let mut model_event_handler = |event| match event {
-                    ModelStreamEvent::OutputProgress => {
-                        let now = Instant::now();
-                        first_output.get_or_insert(now);
-                        if let Some(previous) = last_output {
-                            self.record_metric(RuntimeMetric::ModelInterChunkLatency {
-                                duration: now.duration_since(previous),
-                            });
-                        }
-                        last_output = Some(now);
-                        if !first_token_recorded {
-                            first_token_recorded = true;
-                            self.record_metric(RuntimeMetric::TimeToFirstToken {
-                                duration: now.duration_since(model_started),
-                            });
-                        }
-                    }
-                    ModelStreamEvent::AssistantDelta { text } => {
-                        on_event(TurnStreamEvent::Model(TurnModelEvent::AssistantDelta {
-                            text,
-                        }));
-                    }
-                    ModelStreamEvent::TokenUsage { usage } => {
-                        request_output_tokens = usage.output_tokens;
-                        turn_token_usage.add_assign(usage);
-                        pending_token_usage.add_assign(usage);
-                    }
-                };
-                let model_call = self
-                    .model_client
-                    .stream_complete(request, &mut model_event_handler);
-                let response = self
-                    .await_step_or_abort(
-                        model_call,
-                        &mut abort_signal,
-                        &mut thread,
-                        thread_id,
-                        &session.active_turn_id,
-                        "model request",
-                    )
-                    .await?;
-                self.record_metric(RuntimeMetric::ModelRequestFinished {
-                    status: match &response {
-                        None => MetricStatus::Aborted,
-                        Some(Ok(_)) => MetricStatus::Completed,
-                        Some(Err(_)) => MetricStatus::Failed,
-                    },
-                    duration: model_started.elapsed(),
-                });
-                if matches!(&response, Some(Ok(_))) && request_output_tokens > 0 {
-                    if let (Some(first), Some(last)) = (first_output, last_output) {
-                        let streaming_duration = last.duration_since(first);
-                        if !streaming_duration.is_zero() {
-                            self.record_metric(RuntimeMetric::ModelStreamingThroughput {
-                                output_tokens: request_output_tokens,
-                                streaming_duration,
-                            });
-                        }
-                    }
-                }
-                let Some(response) = response else {
-                    break 'turn_loop TurnOutcome::Aborted {
-                        reason: "turn aborted by caller".to_string(),
-                    };
-                };
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let error = error.to_string();
-                        tracing::error!(error, "turn failed during model request");
-                        self.fail_turn(&mut thread, &session.active_turn_id, error.clone())?;
-                        break 'turn_loop TurnOutcome::Failed { error };
-                    }
-                };
-
-                let response = match response {
-                    ModelResponse::AssistantMessage { text } => ModelResponse::Assistant {
-                        continuation: None,
-                        text: Some(text),
-                        function_calls: Vec::new(),
-                    },
-                    ModelResponse::FunctionCalls { calls } => ModelResponse::Assistant {
-                        continuation: None,
-                        text: None,
-                        function_calls: calls,
-                    },
-                    response => response,
-                };
-                match response {
-                    ModelResponse::Assistant {
-                        continuation,
-                        text,
-                        function_calls,
-                    } => {
-                        let empty = text.as_ref().is_none_or(|text| text.is_empty())
-                            && function_calls.is_empty();
-                        if empty && !self.config.allow_empty_response {
-                            let error = "model returned neither assistant text nor function calls"
-                                .to_string();
-                            tracing::error!(error, "empty model response");
-                            self.fail_turn(&mut thread, &session.active_turn_id, error.clone())?;
-                            break 'turn_loop TurnOutcome::Failed { error };
-                        }
-                        on_event(TurnStreamEvent::Model(TurnModelEvent::AssistantResponse {
-                            text: text.clone(),
-                            function_calls: function_calls.clone(),
-                        }));
-                        let trace_model_response = TraceEventKind::ModelResponse {
-                            text: text.clone(),
-                            function_calls: function_calls.clone(),
-                        };
-                        Self::push_turn_items(
-                            &mut thread,
-                            &session.active_turn_id,
-                            vec![TurnItem::new(
-                                TurnItemSource::Model,
-                                TurnItemKind::ModelResponse {
-                                    continuation,
-                                    text: text.clone(),
-                                    function_calls: function_calls.clone(),
-                                },
-                            )],
-                        )?;
-                        if function_calls.is_empty() {
-                            let proactive = event_source.is_some();
-                            if proactive {
-                                Self::apply_turn_token_usage(
-                                    &mut thread,
-                                    std::mem::take(&mut pending_token_usage),
-                                );
-                            }
-                            let text = text.unwrap_or_default();
-                            let complete = !proactive && active_turn.input.seal_if_empty()?;
-                            if complete {
-                                Self::set_turn_status(
-                                    &mut thread,
-                                    &session.active_turn_id,
-                                    TurnStatus::Completed,
-                                )?;
-                            }
-                            thread = self.commit_thread(thread, lease.fence()).await?;
-                            self.record_trace(
-                                &mut trace_sequence,
-                                thread_id,
-                                &session.active_turn_id,
-                                trace_model_response,
-                            );
-                            if proactive {
-                                wait_for_input = !active_turn.input.has_pending()?;
-                            }
-                            if !complete {
-                                continue;
-                            }
-                            break 'turn_loop if empty {
-                                TurnOutcome::CompletedWithoutMessage
-                            } else {
-                                TurnOutcome::AssistantMessage { text }
-                            };
-                        }
-                        let calls = function_calls;
-                        if calls.is_empty() {
-                            let error = "model returned an empty function call list".to_string();
-                            tracing::warn!(error, "empty function call list");
-                            self.fail_turn(&mut thread, &session.active_turn_id, error.clone())?;
-                            break 'turn_loop TurnOutcome::Failed { error };
-                        }
-
-                        on_event(TurnStreamEvent::State(
-                            TurnStateEvent::FunctionCallsRequested {
-                                calls: calls.clone(),
-                            },
-                        ));
-                        thread = self.commit_thread(thread, lease.fence()).await?;
-                        self.record_trace(
-                            &mut trace_sequence,
-                            thread_id,
-                            &session.active_turn_id,
-                            trace_model_response,
-                        );
-
-                        let remaining_function_calls = limits
-                            .max_function_calls
-                            .saturating_sub(activation_function_calls);
-                        let admitted_call_count = calls.len().min(remaining_function_calls);
-                        activation_function_calls += admitted_call_count;
-                        total_function_calls =
-                            total_function_calls.saturating_add(admitted_call_count);
-
-                        for (call_index, call) in calls.iter().take(admitted_call_count).enumerate()
-                        {
-                            let call_id = call.call_id.clone();
-                            let name = call.name.clone();
-                            on_event(TurnStreamEvent::State(TurnStateEvent::FunctionStarted {
-                                call_id: call_id.clone(),
-                                name: name.clone(),
-                            }));
-                            self.record_trace(
-                                &mut trace_sequence,
-                                thread_id,
-                                &turn_id,
-                                TraceEventKind::FunctionCall {
-                                    call_id: call_id.clone(),
-                                    name: name.clone(),
-                                    arguments: call.arguments.clone(),
-                                },
-                            );
-                            let mut hook_context = FunctionCallHookContext {
-                                thread_id: thread.id.clone(),
-                                turn_id: turn_id.clone(),
-                                call_id: call_id.clone(),
-                                name: name.clone(),
-                                arguments: call.arguments.clone(),
-                                projection: ThreadProjection::from_thread(&thread),
-                            };
-                            let (entered_hooks, pre_hook_result) = self
-                                .run_before_function_call_hooks(&hook_context, &mut on_event)
-                                .await;
-                            let function_started = Instant::now();
-                            let execution = match pre_hook_result {
-                                Ok(()) => {
-                                    Self::push_turn_items(
-                                        &mut thread,
-                                        &turn_id,
-                                        vec![TurnItem::new(
-                                            TurnItemSource::Runtime,
-                                            TurnItemKind::FunctionCallStarted {
-                                                call_id: call_id.clone(),
-                                                name: name.clone(),
-                                                attempt: 1,
-                                            },
-                                        )],
-                                    )?;
-                                    thread = self.commit_thread(thread, lease.fence()).await?;
-                                    hook_context.projection =
-                                        ThreadProjection::from_thread(&thread);
-                                    let context = FunctionContext {
-                                        thread_id: thread.id.clone(),
-                                        metadata: thread.metadata.clone(),
-                                        turn_id: turn_id.clone(),
-                                        call_id: call_id.clone(),
-                                        projection: hook_context.projection.clone(),
-                                        abort_signal: abort_signal.clone(),
-                                    };
-                                    let function_call = self.function_registry.call(
-                                        &call.name,
-                                        call.arguments.clone(),
-                                        context,
-                                    );
-                                    self.await_step_or_abort(
-                                        function_call,
-                                        &mut abort_signal,
-                                        &mut thread,
-                                        thread_id,
-                                        &turn_id,
-                                        "function call",
-                                    )
-                                    .await?
-                                }
-                                Err(error) => Some(Err(error)),
-                            };
-
-                            let Some(execution) = execution else {
-                                self.record_metric(RuntimeMetric::FunctionCallFinished {
-                                    name: name.clone(),
-                                    outcome: FunctionCallOutcome::Aborted,
-                                    duration: function_started.elapsed(),
-                                });
-                                for skipped_call in calls.iter().skip(call_index + 1) {
-                                    self.record_metric(RuntimeMetric::FunctionCallSkipped {
-                                        name: skipped_call.name.clone(),
-                                        reason: FunctionCallSkipReason::TurnAborted,
-                                    });
-                                }
-                                Self::append_aborted_function_outputs(
-                                    &mut thread,
-                                    &turn_id,
-                                    &calls,
-                                    call_index,
-                                )?;
-                                break 'turn_loop TurnOutcome::Aborted {
-                                    reason: "turn aborted by caller".to_string(),
-                                };
-                            };
-                            self.record_metric(RuntimeMetric::FunctionCallFinished {
-                                name: name.clone(),
-                                outcome: match &execution {
-                                    Ok(FunctionExecution::Completed { .. }) => {
-                                        FunctionCallOutcome::Completed
-                                    }
-                                    Ok(FunctionExecution::SuspendedBeforeExecution { .. })
-                                    | Ok(FunctionExecution::SuspendedAfterExecution { .. }) => {
-                                        FunctionCallOutcome::Suspended
-                                    }
-                                    Err(_) => FunctionCallOutcome::Failed,
-                                },
-                                duration: function_started.elapsed(),
-                            });
-                            match execution {
-                                Ok(FunctionExecution::Completed { output }) => {
-                                    let hook_result = FunctionCallHookResult::Completed {
-                                        output: output.clone(),
-                                    };
-                                    let trace_tool_output = TraceEventKind::ToolOutput {
-                                        call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        result: ToolResult::Success {
-                                            output: output.clone(),
-                                        },
-                                    };
-                                    let func_items = vec![TurnItem::new(
-                                        TurnItemSource::Tool,
-                                        TurnItemKind::ToolOutput {
-                                            call_id: call_id.clone(),
-                                            name: name.clone(),
-                                            result: ToolResult::Success { output },
-                                        },
-                                    )];
-                                    Self::push_turn_items(&mut thread, &turn_id, func_items)?;
-                                    thread = self.commit_thread(thread, lease.fence()).await?;
-                                    self.record_trace(
-                                        &mut trace_sequence,
-                                        thread_id,
-                                        &turn_id,
-                                        trace_tool_output,
-                                    );
-                                    hook_context.projection =
-                                        ThreadProjection::from_thread(&thread);
-                                    self.run_after_function_call_hooks(
-                                        &entered_hooks,
-                                        &hook_context,
-                                        hook_result,
-                                        &mut on_event,
-                                    )
-                                    .await;
-                                    on_event(TurnStreamEvent::State(
-                                        TurnStateEvent::FunctionCompleted { call_id, name },
-                                    ));
-                                }
-                                Ok(FunctionExecution::SuspendedBeforeExecution { suspension }) => {
-                                    let mut func_items = Vec::new();
-                                    func_items.push(TurnItem::new(
-                                        TurnItemSource::Runtime,
-                                        TurnItemKind::SuspensionCreated {
-                                            suspension: suspension.clone(),
-                                        },
-                                    ));
-                                    let skipped_calls = calls
-                                        .iter()
-                                        .skip(call_index + 1)
-                                        .map(|skipped_call| {
-                                            let error = "function not executed because a previous function suspended the turn";
-                                            func_items.push(TurnItem::new(
-                                                TurnItemSource::Tool,
-                                                TurnItemKind::ToolOutput {
-                                                    call_id: skipped_call.call_id.clone(),
-                                                    name: skipped_call.name.clone(),
-                                                    result: ToolResult::Error {
-                                                        error: error.to_string(),
-                                                    },
-                                                },
-                                            ));
-                                            (
-                                                skipped_call.call_id.clone(),
-                                                skipped_call.name.clone(),
-                                                error.to_string(),
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    for (_, name, _) in &skipped_calls {
-                                        self.record_metric(RuntimeMetric::FunctionCallSkipped {
-                                            name: name.clone(),
-                                            reason:
-                                                FunctionCallSkipReason::PreviousFunctionSuspended,
-                                        });
-                                    }
-                                    Self::push_turn_items(&mut thread, &turn_id, func_items)?;
-                                    Self::set_turn_status(
-                                        &mut thread,
-                                        &turn_id,
-                                        TurnStatus::Suspended,
-                                    )?;
-                                    thread = self.commit_thread(thread, lease.fence()).await?;
-                                    self.record_trace(
-                                        &mut trace_sequence,
-                                        thread_id,
-                                        &turn_id,
-                                        TraceEventKind::SuspensionCreated {
-                                            suspension: suspension.clone(),
-                                        },
-                                    );
-                                    for (skipped_call_id, skipped_name, error) in &skipped_calls {
-                                        self.record_trace(
-                                            &mut trace_sequence,
-                                            thread_id,
-                                            &turn_id,
-                                            TraceEventKind::ToolOutput {
-                                                call_id: skipped_call_id.clone(),
-                                                name: skipped_name.clone(),
-                                                result: ToolResult::Error {
-                                                    error: error.clone(),
-                                                },
-                                            },
-                                        );
-                                    }
-                                    on_event(TurnStreamEvent::State(TurnStateEvent::Suspended {
-                                        suspension: suspension.clone(),
-                                    }));
-                                    for (skipped_call_id, skipped_name, error) in skipped_calls {
-                                        on_event(TurnStreamEvent::State(
-                                            TurnStateEvent::FunctionFailed {
-                                                call_id: skipped_call_id,
-                                                name: skipped_name,
-                                                error,
-                                            },
-                                        ));
-                                    }
-                                    break 'turn_loop TurnOutcome::Suspended { suspension };
-                                }
-                                Ok(FunctionExecution::SuspendedAfterExecution {
-                                    suspension,
-                                    output,
-                                }) => {
-                                    let hook_result = FunctionCallHookResult::Suspended {
-                                        suspension: suspension.clone(),
-                                        output: output.clone(),
-                                    };
-                                    let trace_tool_output = TraceEventKind::ToolOutput {
-                                        call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        result: ToolResult::Success {
-                                            output: output.clone(),
-                                        },
-                                    };
-                                    let mut func_items = Vec::new();
-                                    func_items.push(TurnItem::new(
-                                        TurnItemSource::Tool,
-                                        TurnItemKind::ToolOutput {
-                                            call_id: call_id.clone(),
-                                            name: name.clone(),
-                                            result: ToolResult::Success { output },
-                                        },
-                                    ));
-                                    func_items.push(TurnItem::new(
-                                        TurnItemSource::Runtime,
-                                        TurnItemKind::SuspensionCreated {
-                                            suspension: suspension.clone(),
-                                        },
-                                    ));
-                                    let skipped_calls = calls
-                                        .iter()
-                                        .skip(call_index + 1)
-                                        .map(|skipped_call| {
-                                            let error = "function not executed because a previous function suspended the turn";
-                                            func_items.push(TurnItem::new(
-                                                TurnItemSource::Tool,
-                                                TurnItemKind::ToolOutput {
-                                                    call_id: skipped_call.call_id.clone(),
-                                                    name: skipped_call.name.clone(),
-                                                    result: ToolResult::Error {
-                                                        error: error.to_string(),
-                                                    },
-                                                },
-                                            ));
-                                            (
-                                                skipped_call.call_id.clone(),
-                                                skipped_call.name.clone(),
-                                                error.to_string(),
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    for (_, name, _) in &skipped_calls {
-                                        self.record_metric(RuntimeMetric::FunctionCallSkipped {
-                                            name: name.clone(),
-                                            reason:
-                                                FunctionCallSkipReason::PreviousFunctionSuspended,
-                                        });
-                                    }
-                                    Self::push_turn_items(&mut thread, &turn_id, func_items)?;
-                                    Self::set_turn_status(
-                                        &mut thread,
-                                        &turn_id,
-                                        TurnStatus::Suspended,
-                                    )?;
-                                    thread = self.commit_thread(thread, lease.fence()).await?;
-                                    self.record_trace(
-                                        &mut trace_sequence,
-                                        thread_id,
-                                        &turn_id,
-                                        TraceEventKind::SuspensionCreated {
-                                            suspension: suspension.clone(),
-                                        },
-                                    );
-                                    self.record_trace(
-                                        &mut trace_sequence,
-                                        thread_id,
-                                        &turn_id,
-                                        trace_tool_output,
-                                    );
-                                    for (skipped_call_id, skipped_name, error) in &skipped_calls {
-                                        self.record_trace(
-                                            &mut trace_sequence,
-                                            thread_id,
-                                            &turn_id,
-                                            TraceEventKind::ToolOutput {
-                                                call_id: skipped_call_id.clone(),
-                                                name: skipped_name.clone(),
-                                                result: ToolResult::Error {
-                                                    error: error.clone(),
-                                                },
-                                            },
-                                        );
-                                    }
-                                    hook_context.projection =
-                                        ThreadProjection::from_thread(&thread);
-                                    self.run_after_function_call_hooks(
-                                        &entered_hooks,
-                                        &hook_context,
-                                        hook_result,
-                                        &mut on_event,
-                                    )
-                                    .await;
-                                    on_event(TurnStreamEvent::State(
-                                        TurnStateEvent::FunctionCompleted {
-                                            call_id: call_id.clone(),
-                                            name: name.clone(),
-                                        },
-                                    ));
-                                    on_event(TurnStreamEvent::State(TurnStateEvent::Suspended {
-                                        suspension: suspension.clone(),
-                                    }));
-                                    for (skipped_call_id, skipped_name, error) in skipped_calls {
-                                        on_event(TurnStreamEvent::State(
-                                            TurnStateEvent::FunctionFailed {
-                                                call_id: skipped_call_id,
-                                                name: skipped_name,
-                                                error,
-                                            },
-                                        ));
-                                    }
-                                    break 'turn_loop TurnOutcome::Suspended { suspension };
-                                }
-                                Err(error) => {
-                                    let error_text = error.to_string();
-                                    let hook_result = FunctionCallHookResult::Failed {
-                                        error: error_text.clone(),
-                                    };
-                                    let trace_tool_output = TraceEventKind::ToolOutput {
-                                        call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        result: ToolResult::Error {
-                                            error: error_text.clone(),
-                                        },
-                                    };
-                                    Self::push_turn_items(
-                                        &mut thread,
-                                        &turn_id,
-                                        vec![TurnItem::new(
-                                            TurnItemSource::Tool,
-                                            TurnItemKind::ToolOutput {
-                                                call_id: call_id.clone(),
-                                                name: name.clone(),
-                                                result: ToolResult::Error {
-                                                    error: error_text.clone(),
-                                                },
-                                            },
-                                        )],
-                                    )?;
-                                    thread = self.commit_thread(thread, lease.fence()).await?;
-                                    self.record_trace(
-                                        &mut trace_sequence,
-                                        thread_id,
-                                        &turn_id,
-                                        trace_tool_output,
-                                    );
-                                    hook_context.projection =
-                                        ThreadProjection::from_thread(&thread);
-                                    self.run_after_function_call_hooks(
-                                        &entered_hooks,
-                                        &hook_context,
-                                        hook_result,
-                                        &mut on_event,
-                                    )
-                                    .await;
-                                    on_event(TurnStreamEvent::State(
-                                        TurnStateEvent::FunctionFailed {
-                                            call_id,
-                                            name,
-                                            error: error_text,
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-
-                        if admitted_call_count < calls.len() {
-                            let error =
-                                AgentError::MaxFunctionCalls(limits.max_function_calls).to_string();
-                            let skipped_error =
-                                format!("function call not executed because {error}");
-                            let skipped_calls = calls
-                                .iter()
-                                .skip(admitted_call_count)
-                                .map(|skipped_call| {
-                                    (skipped_call.call_id.clone(), skipped_call.name.clone())
-                                })
-                                .collect::<Vec<_>>();
-                            for (_, name) in &skipped_calls {
-                                self.record_metric(RuntimeMetric::FunctionCallSkipped {
-                                    name: name.clone(),
-                                    reason: FunctionCallSkipReason::MaxCallsPerTurn,
-                                });
-                            }
-                            Self::push_turn_items(
-                                &mut thread,
-                                &turn_id,
-                                skipped_calls
-                                    .iter()
-                                    .map(|(call_id, name)| {
-                                        TurnItem::new(
-                                            TurnItemSource::Tool,
-                                            TurnItemKind::ToolOutput {
-                                                call_id: call_id.clone(),
-                                                name: name.clone(),
-                                                result: ToolResult::Error {
-                                                    error: skipped_error.clone(),
-                                                },
-                                            },
-                                        )
-                                    })
-                                    .collect(),
-                            )?;
-                            self.fail_turn(&mut thread, &turn_id, error.clone())?;
-                            thread = self.commit_thread(thread, lease.fence()).await?;
-                            for (call_id, name) in skipped_calls {
-                                self.record_trace(
-                                    &mut trace_sequence,
-                                    thread_id,
-                                    &turn_id,
-                                    TraceEventKind::ToolOutput {
-                                        call_id: call_id.clone(),
-                                        name: name.clone(),
-                                        result: ToolResult::Error {
-                                            error: skipped_error.clone(),
-                                        },
-                                    },
-                                );
-                                on_event(TurnStreamEvent::State(TurnStateEvent::FunctionFailed {
-                                    call_id,
-                                    name,
-                                    error: skipped_error.clone(),
-                                }));
-                            }
-                            tracing::warn!(error, "turn exceeded max function calls");
-                            break 'turn_loop TurnOutcome::Failed { error };
-                        }
-                    }
-                    ModelResponse::AssistantMessage { .. }
-                    | ModelResponse::FunctionCalls { .. } => {
-                        unreachable!("legacy model response variants are normalized above")
-                    }
-                }
+                .run(thread, event_source)
+                .await?
             }
         };
-
+        let TurnStats {
+            token_usage: turn_token_usage,
+            pending_token_usage,
+            function_calls: total_function_calls,
+        } = stats;
         Self::apply_turn_token_usage(&mut thread, pending_token_usage);
         self.record_metric(RuntimeMetric::TokenUsage {
             input_tokens: turn_token_usage.input_tokens,
@@ -2033,12 +1299,7 @@ impl Agent {
                 Self::append_aborted_function_outputs(
                     thread,
                     turn_id,
-                    &pending_calls
-                        .iter()
-                        .skip(call_index)
-                        .map(|(call, _)| call.clone())
-                        .collect::<Vec<_>>(),
-                    0,
+                    pending_calls[call_index..].iter().map(|(call, _)| call),
                 )?;
                 *thread = self.commit_thread(thread.clone(), lease.fence()).await?;
                 return Ok(Some(TurnOutcome::Aborted {
@@ -2199,23 +1460,20 @@ impl Agent {
     where
         F: Future<Output = Result<T>> + Send,
     {
-        if abort_signal.is_cancelled() {
-            let reason = "turn aborted by caller".to_string();
-            tracing::info!(thread_id, turn_id, step, "turn aborted before step");
-            self.abort_turn(thread, turn_id, reason)?;
-            return Ok(None);
+        // Each step owns its borrowed waits. Register abort first so a ready
+        // cancellation prevents even the first poll of a side-effecting call.
+        let mut core = ExecutionCore::new();
+        core.register(async {
+            abort_signal.wait_cancelled().await;
+            None
+        });
+        core.register(async move { Some(future.await) });
+        let result = core.wait().await.expect("registered abort and step");
+        if result.is_none() {
+            tracing::info!(thread_id, turn_id, step, "turn aborted by caller");
+            self.abort_turn(thread, turn_id, "turn aborted by caller".into())?;
         }
-
-        tokio::select! {
-            biased;
-            () = abort_signal.wait_cancelled() => {
-                let reason = "turn aborted by caller".to_string();
-                tracing::info!(thread_id, turn_id, step, "turn aborted");
-                self.abort_turn(thread, turn_id, reason)?;
-                Ok(None)
-            }
-            result = future => Ok(Some(result)),
-        }
+        Ok(result)
     }
 
     fn emit_turn_token_usage(on_event: &mut TurnEventHandler<'_>, usage: TokenUsage) {
@@ -2322,15 +1580,13 @@ impl Agent {
         Ok(())
     }
 
-    fn append_aborted_function_outputs(
+    fn append_aborted_function_outputs<'a>(
         thread: &mut Thread,
         turn_id: &str,
-        calls: &[ModelFunctionCall],
-        first_unfinished: usize,
+        calls: impl IntoIterator<Item = &'a ModelFunctionCall>,
     ) -> Result<()> {
         let items = calls
-            .iter()
-            .skip(first_unfinished)
+            .into_iter()
             .map(|call| {
                 TurnItem::new(
                     TurnItemSource::Tool,
@@ -3252,6 +2508,66 @@ mod tests {
 
         let thread = store.load("t").await.expect("thread");
         assert_eq!(thread.token_usage, usage);
+    }
+
+    #[tokio::test]
+    async fn pre_execution_suspension_leaves_current_call_open_and_skips_remaining_calls() {
+        let store = Arc::new(TestStore::default());
+        let hooks = Arc::new(Mutex::new(Vec::new()));
+        let calls = ["approval", "test_function"]
+            .into_iter()
+            .map(|name| ModelFunctionCall {
+                call_id: name.into(),
+                name: name.into(),
+                arguments: json!({}),
+            })
+            .collect();
+        let agent = agent_with(store.clone(), vec![ModelResponse::FunctionCalls { calls }])
+            .with_function(SimpleFunction::new(
+                FunctionSpec {
+                    name: "approval".into(),
+                    description: "Wait for approval".into(),
+                    parameters: json!({}),
+                },
+                json!({}),
+                FunctionLimits {
+                    time_budget: Duration::from_secs(1),
+                    max_output_bytes: 1024,
+                },
+                FunctionRecoveryPolicy::NonIdempotent,
+                |_, _| async {
+                    Ok(FunctionExecution::SuspendedBeforeExecution {
+                        suspension: Suspension {
+                            id: "approval-request".into(),
+                            kind: SuspensionKind::HumanApproval,
+                            payload: json!({"deferred": true, "call_id": "approval"}),
+                        },
+                    })
+                },
+            ))
+            .with_function_call_hook(RecordingHook::new("audit", hooks.clone()));
+
+        let outcome = agent
+            .run_turn("t", "start", json!({}), |_| {})
+            .await
+            .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Suspended { .. }));
+        assert_eq!(*hooks.lock().unwrap(), ["before:audit:approval"]);
+        let thread = store.load("t").await.unwrap();
+        let outputs: Vec<_> = thread.turns[0]
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                TurnItemKind::ToolOutput {
+                    call_id, result, ..
+                } => Some((call_id.as_str(), result)),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            outputs.as_slice(),
+            [("test_function", ToolResult::Error { .. })]
+        ));
     }
 
     #[tokio::test]

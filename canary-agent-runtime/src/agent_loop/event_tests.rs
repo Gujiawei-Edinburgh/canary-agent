@@ -249,3 +249,48 @@ async fn a_closed_source_without_input_does_not_open_a_turn() {
         Err(AgentError::ThreadNotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn ready_steering_leaves_a_simultaneous_source_event_queued() {
+    let queue = InputQueue::new(1);
+    let _receipt = queue.enqueue("correction".into()).unwrap();
+    let (sender, mut source) = mpsc::channel(1);
+    sender.try_send(user("next")).unwrap();
+
+    assert!(matches!(
+        wait_for_work(&mut source, &queue).await.unwrap(),
+        TurnWake::Steering
+    ));
+    assert_eq!(source.try_recv().unwrap(), user("next"));
+    assert_eq!(queue.drain().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn proactive_steering_before_parking_keeps_the_current_iteration_budget() {
+    let store = Arc::new(TestStore::default());
+    let mut agent = agent_with(store, vec![answer("first")]);
+    agent.config.mode = AgentMode::Proactive;
+    agent.config.turn_execution_limits.max_model_iterations = 1;
+    let (sender, mut source) = mpsc::channel(1);
+    sender.try_send(user("start")).unwrap();
+    drop(sender);
+
+    let outcome = agent
+        .run_events("thread", Value::Null, &mut source, |event| match event {
+            TurnStreamEvent::Model(TurnModelEvent::AssistantResponse { .. }) => {
+                agent.steer("thread", "follow-up").unwrap();
+            }
+            TurnStreamEvent::State(TurnStateEvent::WaitingForInput) => {
+                panic!("queued steering should bypass the idle wait")
+            }
+            _ => {}
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed {
+            error: AgentError::MaxIterations(1).to_string()
+        }
+    );
+}
