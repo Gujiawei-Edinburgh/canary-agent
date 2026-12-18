@@ -1,25 +1,38 @@
-# Reactive and Proactive Execution
+# Driving the agent with events
 
-Both modes use the same turn loop. The difference is what happens when no
-internal work remains.
+Use `run_turn` for one user message. It returns the final outcome once tool
+calls and queued refinements have been processed.
 
-| Mode | Behavior |
-| --- | --- |
-| Reactive (default) | `run_turn` takes a user message directly and returns its outcome. `run_events` consumes at most one event from its source. |
-| Proactive | `run_events` opens one turn on the first ready event. That turn stays open between events. `run_turn` remains a one-shot API with no event source. |
+Use `run_events` to listen to a source. The first event opens a turn and
+acquires the thread lease. An external event can start work without a user
+message. The host chooses which events to deliver.
+
+For example, a host can schedule a wake-up through `timer_tool`. When the
+timer expires, the host sends an `AgentEvent::External` to the source.
+The agent can then call `get_user_interests_tool` and
+`find_interested_things_tool` to decide whether to notify the user.
+The application supplies these tools and controls message delivery.
 
 ```text
-wait for ready event -> journal input -> model <-> tools
-        ^                                             |
-        +------ no work left, same proactive turn ----+
+wait for event -> journal input -> model <-> tools
+       ^                               |
+       +------ no work left -----------+
 ```
 
-In reactive mode, a response with no tool calls and no queued refinements
-completes the turn. In proactive mode, the same condition parks the turn in
-`wait()` and emits `WaitingForInput`. The turn keeps its ID, journal, and
-thread lease while idle. The lease is first acquired after the initial event.
-Tool results re-enter the model loop without waiting for an external event.
-A queued refinement also wakes an idle turn, without cancelling work in flight.
+Tool results and queued refinements trigger another iteration immediately.
+Once the turn runs out of work, it emits `WaitingForInput` and keeps its ID,
+journal, and thread lease. Steering can also wake the idle turn.
+
+## Migrating existing callers
+
+Remove the `mode` field from agent configuration and runtime policy literals.
+Older JSON specs still load. Serializing them again omits the field, so
+recomputing a digest for a spec that explicitly stored it can change the digest.
+
+If you previously used `run_events` for a single event, supply a source that
+closes after that event or use `run_turn` for user text. An open source keeps
+the call pending. Read responses through `on_event` because normal source
+closure returns `TurnOutcome::CompletedWithoutMessage`.
 
 ## Event Sources
 
@@ -31,12 +44,8 @@ invokes the agent again for each event. There is no polling, built-in timer
 scheduler, or automatic model invocation while idle.
 
 ```rust,ignore
-let config = AgentConfig {
-    mode: AgentMode::Proactive,
-    ..AgentConfig::default()
-};
-// Construct the agent with config and pass tx to the registered producers.
 let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(32);
+// Move tx into the host's producers. The last sender dropping closes the source.
 let outcome = agent
     .run_events("thread-id", serde_json::Value::Null, &mut rx, |event| {
         println!("{event:?}");

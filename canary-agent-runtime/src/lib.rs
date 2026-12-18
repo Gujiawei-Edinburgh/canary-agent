@@ -16,7 +16,6 @@ pub use agent_loop::{
     FunctionCallHookResult, FunctionHookEvent, FunctionHookPhase, TurnAbortHandle, TurnAbortSignal,
     TurnExecutionLimits, TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStreamEvent,
 };
-pub use canary_agent_revision::AgentMode;
 pub use context::{
     ApproximateTokenEstimator, CompactingContextBuilder, CompactionInput, ContextBuildInput,
     ContextBuildOutput, ContextBuilder, ContextCompactor, OversizedGroupPolicy, TokenEstimator,

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::model::ModelResponse;
 
-/// Limits restart on a proactive wake. The iteration number and token totals
+/// Limits reset when an idle turn wakes. The iteration number and token totals
 /// span the entire turn, including all of its activations.
 #[derive(Default)]
 struct Activation {

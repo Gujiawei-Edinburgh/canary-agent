@@ -36,7 +36,6 @@ fn spec() -> AgentSpec {
         },
         tools: BTreeMap::from([(String::from("search"), tool("search"))]),
         runtime: RuntimePolicySpec {
-            mode: Default::default(),
             allow_empty_response: false,
             context_builder: ComponentRef::new("test::ContextBuilder", json!({}))
                 .expect("context builder"),
@@ -50,6 +49,16 @@ fn spec() -> AgentSpec {
             id: "application-build-1".to_string(),
         },
     }
+}
+
+#[test]
+fn legacy_runtime_mode_is_ignored_when_loading_specs() {
+    let current = spec();
+    let mut legacy = serde_json::to_value(&current).unwrap();
+    assert!(legacy["runtime"].get("mode").is_none());
+    legacy["runtime"]["mode"] = json!("proactive");
+    let restored: AgentSpec = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored, current);
 }
 
 fn repository_path() -> PathBuf {

@@ -134,24 +134,8 @@ impl ToolSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentMode {
-    #[default]
-    Reactive,
-    Proactive,
-}
-
-impl AgentMode {
-    fn is_reactive(&self) -> bool {
-        *self == Self::Reactive
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimePolicySpec {
-    #[serde(default, skip_serializing_if = "AgentMode::is_reactive")]
-    pub mode: AgentMode,
     #[serde(default)]
     pub allow_empty_response: bool,
     pub context_builder: ComponentRef,

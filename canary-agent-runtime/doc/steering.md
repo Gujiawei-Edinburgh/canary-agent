@@ -20,11 +20,11 @@ iteration 2: drain queued input -> context -> model -> ...
   response is retained, not discarded because newer input exists.
 - Requested tool calls still execute. A queued refinement does not implicitly
   cancel or rewrite them. The next inference decides what to do with new facts.
-- A response without tool calls ends a reactive turn if the queue is empty.
-  A proactive turn waits instead. If the queue has input, another iteration
-  processes it without ending or parking the turn.
+- After a response without tool calls, queued refinements trigger another
+  iteration. With an empty queue, `run_turn` completes and `run_events`
+  waits for input or source closure.
 - Iteration and function-call limits include steering-driven follow-ups
-  within the same active pass. Waking an idle proactive turn starts a new
+  within the same active pass. Waking an idle turn starts a new
   execution budget.
 
 These are scheduling rules, not business decisions. The model interprets the

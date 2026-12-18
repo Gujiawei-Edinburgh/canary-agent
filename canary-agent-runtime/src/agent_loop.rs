@@ -26,8 +26,8 @@ use canary_agent_kernel::events::{
 use canary_agent_kernel::projection::ThreadProjection;
 use canary_agent_kernel::RevisionToken;
 use canary_agent_revision::{
-    AgentBuildRef, AgentId, AgentMode, AgentSpec, ModelSpec, PromptSpec, RuntimePolicySpec,
-    ToolInterfaceSpec, ToolSpec,
+    AgentBuildRef, AgentId, AgentSpec, ModelSpec, PromptSpec, RuntimePolicySpec, ToolInterfaceSpec,
+    ToolSpec,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -58,7 +58,6 @@ mod event_tests;
 
 #[derive(Clone)]
 pub struct AgentConfig {
-    pub mode: AgentMode,
     /// Accept a completed model response with no text or function calls as success.
     pub allow_empty_response: bool,
     pub agent_id: String,
@@ -84,7 +83,6 @@ impl Default for TurnExecutionLimits {
 impl std::fmt::Debug for AgentConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentConfig")
-            .field("mode", &self.mode)
             .field("allow_empty_response", &self.allow_empty_response)
             .field("agent_id", &self.agent_id)
             .field("turn_execution_limits", &self.turn_execution_limits)
@@ -96,7 +94,6 @@ impl std::fmt::Debug for AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            mode: AgentMode::Reactive,
             agent_id: "agent".to_string(),
             allow_empty_response: false,
             turn_execution_limits: TurnExecutionLimits::default(),
@@ -300,11 +297,6 @@ struct ActiveTurnGuard {
     input: InputQueue,
 }
 
-enum TurnStart<'a> {
-    Ready(AgentEvent),
-    Wait(&'a mut dyn AgentEventSource),
-}
-
 struct InitialInput<'a> {
     event: AgentEvent,
     metadata: Value,
@@ -493,7 +485,6 @@ impl Agent {
             },
             tools,
             runtime: RuntimePolicySpec {
-                mode: self.config.mode,
                 allow_empty_response: self.config.allow_empty_response,
                 context_builder: self.context_builder.descriptor(),
                 hooks: self
@@ -598,7 +589,7 @@ impl Agent {
     }
 
     /// Runs one user turn immediately without waiting on an event source.
-    /// In either mode, `metadata` only initializes newly created threads.
+    /// `metadata` only initializes newly created threads.
     pub async fn run_turn<'a, F>(
         &self,
         thread_id: &str,
@@ -611,18 +602,21 @@ impl Agent {
     {
         self.run_input_turn(
             thread_id,
-            TurnStart::Ready(AgentEvent::User {
-                text: user_text.into(),
-            }),
-            metadata,
+            InitialInput {
+                event: AgentEvent::User {
+                    text: user_text.into(),
+                },
+                metadata,
+                source: None,
+            },
             on_event,
         )
         .await
     }
 
     /// Waits for readiness, then handles events in one turn on `thread_id`.
-    /// In proactive mode the turn stays open while waiting for more input.
-    /// In reactive mode only the first source event is used.
+    /// The turn waits between events until the source closes or the turn
+    /// terminates. Read individual responses through `on_event`.
     /// If the source closes before any event, no turn is created.
     pub async fn run_events(
         &self,
@@ -631,36 +625,29 @@ impl Agent {
         source: &mut dyn AgentEventSource,
         on_event: impl FnMut(TurnStreamEvent) + Send,
     ) -> Result<TurnOutcome> {
-        self.run_input_turn(thread_id, TurnStart::Wait(source), metadata, on_event)
-            .await
+        let Some(event) = source.wait().await? else {
+            return Ok(TurnOutcome::CompletedWithoutMessage);
+        };
+        self.run_input_turn(
+            thread_id,
+            InitialInput {
+                event,
+                metadata,
+                source: Some(source),
+            },
+            on_event,
+        )
+        .await
     }
 
     async fn run_input_turn(
         &self,
         thread_id: &str,
-        start: TurnStart<'_>,
-        metadata: Value,
+        input: InitialInput<'_>,
         on_event: impl FnMut(TurnStreamEvent) + Send,
     ) -> Result<TurnOutcome> {
-        let (event, source) = match start {
-            TurnStart::Ready(event) => (event, None),
-            TurnStart::Wait(source) => {
-                let Some(event) = source.wait().await? else {
-                    return Ok(TurnOutcome::CompletedWithoutMessage);
-                };
-                (
-                    event,
-                    (self.config.mode == AgentMode::Proactive).then_some(source),
-                )
-            }
-        };
         let active_turn = self.register_active_turn(thread_id)?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
-        let input = InitialInput {
-            event,
-            metadata,
-            source,
-        };
         self.run_turn_internal(thread_id, Some(input), &active_turn, on_event, 0, &lease)
             .await
     }

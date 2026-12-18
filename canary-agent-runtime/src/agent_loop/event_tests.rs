@@ -16,23 +16,36 @@ fn answer(text: &str) -> ModelResponse {
 }
 
 #[tokio::test]
-async fn reactive_run_uses_one_initial_event() {
+async fn timer_events_can_start_and_continue_a_turn_without_user_input() {
     let store = Arc::new(TestStore::default());
-    let agent = agent_with(store.clone(), vec![answer("hello")]);
+    let agent = agent_with(store.clone(), vec![answer("morning"), answer("evening")]);
     let (sender, mut source) = mpsc::channel(2);
-    sender.send(user("first")).await.unwrap();
-    sender.send(user("second")).await.unwrap();
+    for id in ["am", "pm"] {
+        sender
+            .try_send(AgentEvent::External {
+                source: "timer_tool".into(),
+                name: "timer_elapsed".into(),
+                payload: json!({"timer_id": id}),
+            })
+            .unwrap();
+    }
+    drop(sender);
+
+    let mut replies = Vec::new();
     let outcome = agent
-        .run_events("thread", json!({}), &mut source, |_| {})
+        .run_events("thread", json!({}), &mut source, |event| {
+            if let TurnStreamEvent::Model(TurnModelEvent::AssistantResponse {
+                text: Some(text),
+                ..
+            }) = event
+            {
+                replies.push(text);
+            }
+        })
         .await
         .unwrap();
-    assert_eq!(
-        outcome,
-        TurnOutcome::AssistantMessage {
-            text: "hello".into()
-        }
-    );
-    assert_eq!(source.try_recv().unwrap(), user("second"));
+    assert_eq!(replies, ["morning", "evening"]);
+    assert_eq!(outcome, TurnOutcome::CompletedWithoutMessage);
     assert_eq!(store.load("thread").await.unwrap().turns.len(), 1);
 }
 
@@ -59,7 +72,7 @@ impl ModelClient for MeteredModel {
 }
 
 #[tokio::test]
-async fn proactive_source_wakes_the_same_turn_and_tool_followups_need_no_event() {
+async fn source_wakes_the_same_turn_and_tool_followups_need_no_event() {
     fn call(id: &str) -> ModelResponse {
         ModelResponse::FunctionCalls {
             calls: vec![ModelFunctionCall {
@@ -80,7 +93,6 @@ async fn proactive_source_wakes_the_same_turn_and_tool_followups_need_no_event()
     let trace = Arc::new(RecordingTraceCollector::default());
     let agent = Agent::new(
         AgentConfig {
-            mode: AgentMode::Proactive,
             turn_execution_limits: TurnExecutionLimits {
                 max_model_iterations: 2,
                 max_function_calls: 1,
@@ -93,10 +105,6 @@ async fn proactive_source_wakes_the_same_turn_and_tool_followups_need_no_event()
         Arc::new(crate::LocalSessionCoordinator::default()),
     )
     .with_shared_trace_collector(trace.clone());
-    assert_eq!(
-        agent.spec_snapshot("build").runtime.mode,
-        AgentMode::Proactive
-    );
     let (sender, mut source) = mpsc::channel(2);
     let (idle, mut waits) = mpsc::unbounded_channel();
     let driver = tokio::spawn(async move {
@@ -171,10 +179,9 @@ async fn proactive_source_wakes_the_same_turn_and_tool_followups_need_no_event()
 }
 
 #[tokio::test]
-async fn steering_and_abort_wake_a_proactive_turn_without_a_source_event() {
+async fn steering_and_abort_wake_an_idle_turn_without_a_source_event() {
     let store = Arc::new(TestStore::default());
-    let mut agent = agent_with(store.clone(), vec![answer("first"), answer("refined")]);
-    agent.config.mode = AgentMode::Proactive;
+    let agent = agent_with(store.clone(), vec![answer("first"), answer("refined")]);
     let (sender, mut source) = mpsc::channel::<AgentEvent>(1);
     sender.send(user("start")).await.unwrap();
     let (idle, mut waits) = mpsc::unbounded_channel();
@@ -266,10 +273,9 @@ async fn ready_steering_leaves_a_simultaneous_source_event_queued() {
 }
 
 #[tokio::test]
-async fn proactive_steering_before_parking_keeps_the_current_iteration_budget() {
+async fn steering_before_parking_keeps_the_current_iteration_budget() {
     let store = Arc::new(TestStore::default());
     let mut agent = agent_with(store, vec![answer("first")]);
-    agent.config.mode = AgentMode::Proactive;
     agent.config.turn_execution_limits.max_model_iterations = 1;
     let (sender, mut source) = mpsc::channel(1);
     sender.try_send(user("start")).unwrap();

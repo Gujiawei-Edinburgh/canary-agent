@@ -21,7 +21,7 @@ pub use local_store::LocalRevisionStore;
 pub use merge::{MergeConflict, MergeResult};
 pub use revision::{AgentRevision, CommitMessage, RevisionMetadata};
 pub use spec::{
-    AgentBuildRef, AgentMode, AgentSpec, ComponentRef, ModelSpec, PromptSpec, RuntimePolicySpec,
+    AgentBuildRef, AgentSpec, ComponentRef, ModelSpec, PromptSpec, RuntimePolicySpec,
     ToolInterfaceSpec, ToolSpec, TurnExecutionLimitsSpec,
 };
 pub use store::{RevisionFuture, RevisionStore};
