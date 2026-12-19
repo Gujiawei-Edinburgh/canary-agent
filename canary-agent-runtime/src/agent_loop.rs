@@ -1,7 +1,9 @@
 use crate::context::{CompactingContextBuilder, ContextBuildInput, ContextBuilder};
 use crate::error::{AgentError, Result};
 use crate::events::{AgentEvent, AgentEventSource};
-use crate::execution::ExecutionCore;
+use crate::execution::{
+    Event, ExecutionConfig, ExecutionCore, InterestHandle, ModelIngress, Registration, WaitFor,
+};
 use crate::functions::{
     FunctionContext, FunctionExecution, FunctionRecoveryPolicy, FunctionRegistry,
     SuspensionResolution,
@@ -11,6 +13,7 @@ use crate::metrics::{
     NoopMetricsRecorder, RuntimeMetric,
 };
 use crate::model::{ModelClient, ModelFunctionCall, ModelRequest};
+use crate::model::{ModelDriver, ModelInput, ModelOutput};
 #[cfg(test)]
 use crate::model::{ModelResponse, ModelStreamEvent};
 use crate::session::{SessionCoordinator, SessionLease};
@@ -38,8 +41,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::watch;
 
-mod request_driver;
-use request_driver::RequestDriver;
+mod turn;
+use turn::TurnExecutor;
 
 #[derive(Default)]
 struct TurnStats {
@@ -51,6 +54,10 @@ struct TurnStats {
 #[cfg(test)]
 #[path = "agent_loop/steering_tests.rs"]
 mod steering_tests;
+
+#[cfg(test)]
+#[path = "agent_loop/driver_tests.rs"]
+mod driver_tests;
 
 #[cfg(test)]
 #[path = "agent_loop/event_tests.rs"]
@@ -165,6 +172,7 @@ pub enum TurnStateEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnModelEvent {
+    SessionOutput(ModelOutput),
     RequestStarted {
         iteration: usize,
     },
@@ -284,12 +292,14 @@ pub trait FunctionCallHook: Send + Sync {
 }
 
 struct ActiveTurn {
+    model_input: Option<ModelIngress>,
     id: u64,
     handle: TurnAbortHandle,
-    input: InputQueue,
+    input: Option<InputQueue>,
 }
 
-struct ActiveTurnGuard {
+struct ActiveTurnGuard<'a> {
+    core: ExecutionCore<'a>,
     thread_id: String,
     id: u64,
     registry: Arc<Mutex<HashMap<String, ActiveTurn>>>,
@@ -297,30 +307,9 @@ struct ActiveTurnGuard {
     input: InputQueue,
 }
 
-struct InitialInput<'a> {
+struct InitialInput {
     event: AgentEvent,
     metadata: Value,
-    source: Option<&'a mut dyn AgentEventSource>,
-}
-
-enum TurnWake {
-    Steering,
-    Event(AgentEvent),
-    SourceClosed,
-}
-
-async fn wait_for_work(source: &mut dyn AgentEventSource, queue: &InputQueue) -> Result<TurnWake> {
-    // Steering wins a tie without consuming an external event. Both waits
-    // are cancel-safe when the enclosing turn is aborted.
-    let mut core = ExecutionCore::new();
-    core.register(async { queue.wait_pending().await.map(|()| TurnWake::Steering) });
-    core.register(async {
-        source.wait().await.map(|event| match event {
-            Some(event) => TurnWake::Event(event),
-            None => TurnWake::SourceClosed,
-        })
-    });
-    core.wait().await.expect("registered steering and source")
 }
 
 fn event_fact(event: AgentEvent) -> (TurnItem, TraceEventKind) {
@@ -360,7 +349,21 @@ fn event_fact(event: AgentEvent) -> (TurnItem, TraceEventKind) {
     }
 }
 
-impl Drop for ActiveTurnGuard {
+impl ActiveTurnGuard<'_> {
+    fn enable_steering(&self) -> Result<()> {
+        let mut turns = self
+            .registry
+            .lock()
+            .map_err(|_| AgentError::SessionCoordinator("active turn registry poisoned".into()))?;
+        let turn = turns
+            .get_mut(&self.thread_id)
+            .ok_or_else(|| AgentError::TurnNotActive(self.thread_id.clone()))?;
+        turn.input = Some(self.input.clone());
+        Ok(())
+    }
+}
+
+impl Drop for ActiveTurnGuard<'_> {
     fn drop(&mut self) {
         self.input
             .close("turn ended before the next steering boundary");
@@ -379,7 +382,7 @@ impl Drop for ActiveTurnGuard {
 pub struct Agent {
     config: AgentConfig,
     store: Arc<dyn ThreadStore>,
-    model_client: Arc<dyn ModelClient>,
+    execution: ExecutionConfig,
     function_registry: FunctionRegistry,
     function_call_hooks: Vec<Arc<dyn FunctionCallHook>>,
     context_builder: Arc<dyn ContextBuilder>,
@@ -399,10 +402,42 @@ impl Agent {
         function_registry: FunctionRegistry,
         session_coordinator: Arc<dyn SessionCoordinator>,
     ) -> Self {
+        Self::configured(
+            config,
+            store,
+            ExecutionConfig::request_response(model_client),
+            function_registry,
+            session_coordinator,
+        )
+    }
+
+    pub fn new_with_driver(
+        config: AgentConfig,
+        store: Arc<dyn ThreadStore>,
+        driver: Arc<dyn ModelDriver>,
+        function_registry: FunctionRegistry,
+        session_coordinator: Arc<dyn SessionCoordinator>,
+    ) -> Self {
+        Self::configured(
+            config,
+            store,
+            ExecutionConfig::new(driver),
+            function_registry,
+            session_coordinator,
+        )
+    }
+
+    fn configured(
+        config: AgentConfig,
+        store: Arc<dyn ThreadStore>,
+        execution: ExecutionConfig,
+        function_registry: FunctionRegistry,
+        session_coordinator: Arc<dyn SessionCoordinator>,
+    ) -> Self {
         Self {
             config,
             store,
-            model_client,
+            execution,
             function_registry,
             function_call_hooks: Vec::new(),
             context_builder: Arc::new(CompactingContextBuilder::default()),
@@ -413,6 +448,23 @@ impl Agent {
             next_active_turn_id: Arc::new(AtomicU64::new(1)),
             steering_capacity: 64,
         }
+    }
+
+    /// Queue transient input on a live driver after the first RequestStarted.
+    /// Admission is bounded and does not imply provider consumption or persistence.
+    pub fn try_send_model_input(&self, thread_id: &str, input: ModelInput) -> Result<()> {
+        let active = self
+            .active_turns
+            .lock()
+            .map_err(|_| AgentError::SessionCoordinator("active turn registry poisoned".into()))?;
+        let turn = active
+            .get(thread_id)
+            .ok_or_else(|| AgentError::TurnNotActive(thread_id.to_string()))?;
+        let sender = turn
+            .model_input
+            .as_ref()
+            .ok_or_else(|| AgentError::Model("live input unavailable".into()))?;
+        sender.try_send(input)
     }
 
     pub fn abort(&self, thread_id: &str) -> Result<()> {
@@ -438,7 +490,8 @@ impl Agent {
             .get(thread_id)
             .ok_or_else(|| AgentError::TurnNotActive(thread_id.into()))?
             .input
-            .clone();
+            .clone()
+            .ok_or_else(|| AgentError::TurnNotActive(thread_id.into()))?;
         input.enqueue(text.into())
     }
 
@@ -448,10 +501,10 @@ impl Agent {
         self
     }
 
-    /// Builds a declarative snapshot from the live model client and function
+    /// Builds a declarative snapshot from the model driver and function
     /// registry. Tool implementations are intentionally not part of it.
     pub fn spec_snapshot(&self, build: impl Into<AgentBuildRef>) -> AgentSpec {
-        let model = self.model_client.model_descriptor();
+        let model = self.execution.model_descriptor();
         let tools = self
             .function_registry
             .descriptors()
@@ -501,7 +554,8 @@ impl Agent {
         }
     }
 
-    fn register_active_turn(&self, thread_id: &str) -> Result<ActiveTurnGuard> {
+    fn begin_execution<'a>(&'a self, thread_id: &str) -> Result<ActiveTurnGuard<'a>> {
+        let mut core = self.execution.core();
         let (handle, signal) = turn_abort_pair();
         let id = self.next_active_turn_id.fetch_add(1, Ordering::Relaxed);
         let mut active = self
@@ -515,12 +569,16 @@ impl Agent {
         active.insert(
             thread_id.to_string(),
             ActiveTurn {
+                model_input: None,
                 id,
                 handle,
-                input: input.clone(),
+                input: None,
             },
         );
+        let mut abort = signal.clone();
+        core.abort_on(async move { abort.wait_cancelled().await });
         Ok(ActiveTurnGuard {
+            core,
             thread_id: thread_id.to_string(),
             id,
             registry: self.active_turns.clone(),
@@ -600,24 +658,28 @@ impl Agent {
     where
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
-        self.run_input_turn(
-            thread_id,
-            InitialInput {
-                event: AgentEvent::User {
-                    text: user_text.into(),
-                },
-                metadata,
-                source: None,
-            },
-            on_event,
-        )
-        .await
+        let mut active = self.begin_execution(thread_id)?;
+        active.core.register_once(AgentEvent::User {
+            text: user_text.into(),
+        });
+        self.run_registered(active, metadata, on_event).await
     }
 
-    /// Waits for readiness, then handles events in one turn on `thread_id`.
-    /// The turn waits between events until the source closes or the turn
-    /// terminates. Read individual responses through `on_event`.
-    /// If the source closes before any event, no turn is created.
+    /// Register independent sources for this execution. The handle can be
+    /// cloned for dynamic changes. Drop it to finish when all sources close.
+    pub async fn run(
+        &self,
+        thread_id: &str,
+        metadata: Value,
+        configure: impl FnOnce(InterestHandle) -> Result<()> + Send,
+        on_event: impl FnMut(TurnStreamEvent) + Send,
+    ) -> Result<TurnOutcome> {
+        let mut active = self.begin_execution(thread_id)?;
+        configure(active.core.controls())?;
+        self.run_registered(active, metadata, on_event).await
+    }
+
+    /// Compatibility entry point for one borrowed, recurring source.
     pub async fn run_events(
         &self,
         thread_id: &str,
@@ -625,30 +687,36 @@ impl Agent {
         source: &mut dyn AgentEventSource,
         on_event: impl FnMut(TurnStreamEvent) + Send,
     ) -> Result<TurnOutcome> {
-        let Some(event) = source.wait().await? else {
-            return Ok(TurnOutcome::CompletedWithoutMessage);
-        };
-        self.run_input_turn(
-            thread_id,
-            InitialInput {
-                event,
-                metadata,
-                source: Some(source),
-            },
-            on_event,
-        )
-        .await
+        let mut active = self.begin_execution(thread_id)?;
+        active
+            .core
+            .register_source(Registration::new(), Box::new(source));
+        self.run_registered(active, metadata, on_event).await
     }
 
-    async fn run_input_turn(
-        &self,
-        thread_id: &str,
-        input: InitialInput<'_>,
+    async fn run_registered<'a>(
+        &'a self,
+        mut active: ActiveTurnGuard<'a>,
+        metadata: Value,
         on_event: impl FnMut(TurnStreamEvent) + Send,
     ) -> Result<TurnOutcome> {
-        let active_turn = self.register_active_turn(thread_id)?;
+        // Reserve the execution before consuming any source. Only acquire
+        // the durable lease after the first actual event.
+        let thread_id = active.thread_id.as_str();
+        let event = match active.core.wait(WaitFor::Input).await {
+            Event::Input(input) => input?,
+            Event::InputsClosed => return Ok(TurnOutcome::CompletedWithoutMessage),
+            Event::Abort => {
+                return Ok(TurnOutcome::Aborted {
+                    reason: "turn aborted by caller".into(),
+                })
+            }
+            _ => unreachable!("no model or tool before first input"),
+        };
+        active.enable_steering()?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
-        self.run_turn_internal(thread_id, Some(input), &active_turn, on_event, 0, &lease)
+        let input = InitialInput { event, metadata };
+        self.run_turn_internal(Some(input), &mut active, on_event, 0, &lease)
             .await
     }
 
@@ -662,9 +730,10 @@ impl Agent {
     where
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
-        let active_turn = self.register_active_turn(thread_id)?;
+        let mut active_turn = self.begin_execution(thread_id)?;
+        active_turn.enable_steering()?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
-        self.run_turn_internal(thread_id, None, &active_turn, on_event, 0, &lease)
+        self.run_turn_internal(None, &mut active_turn, on_event, 0, &lease)
             .await
     }
 
@@ -683,9 +752,9 @@ impl Agent {
     where
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
-        let active_turn = self.register_active_turn(thread_id)?;
+        let mut active_turn = self.begin_execution(thread_id)?;
+        active_turn.enable_steering()?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
-        let mut abort_signal = active_turn.signal.clone();
         let mut on_event = on_event;
         let mut suspended_outcome = None;
         let should_continue = {
@@ -814,19 +883,15 @@ impl Agent {
                         turn_id: pending.turn_id.clone(),
                         call_id: call.call_id.clone(),
                         projection: projection.clone(),
-                        abort_signal: abort_signal.clone(),
+                        abort_signal: active_turn.signal.clone(),
                     };
-                    let execution =
-                        self.function_registry
-                            .call(&call.name, call.arguments.clone(), context);
                     let execution = self
-                        .await_step_or_abort(
-                            execution,
-                            &mut abort_signal,
+                        .await_function(
+                            &mut active_turn.core,
+                            &call,
+                            context,
                             &mut thread,
-                            thread_id,
                             &pending.turn_id,
-                            "resumed function call",
                         )
                         .await?;
                     let Some(execution) = execution else {
@@ -923,7 +988,7 @@ impl Agent {
         }
         if should_continue {
             return self
-                .run_turn_internal(thread_id, None, &active_turn, on_event, 1, &lease)
+                .run_turn_internal(None, &mut active_turn, on_event, 1, &lease)
                 .await;
         }
         Ok(TurnOutcome::Failed {
@@ -932,10 +997,9 @@ impl Agent {
     }
 
     async fn run_turn_internal<'a, F>(
-        &self,
-        thread_id: &str,
-        initial: Option<InitialInput<'_>>,
-        active_turn: &ActiveTurnGuard,
+        &'a self,
+        initial: Option<InitialInput>,
+        active_turn: &mut ActiveTurnGuard<'a>,
         mut on_event: F,
         mut trace_sequence: u64,
         lease: &SessionLease,
@@ -943,6 +1007,8 @@ impl Agent {
     where
         F: FnMut(TurnStreamEvent) + Send + 'a,
     {
+        let thread_id = active_turn.thread_id.clone();
+        let thread_id = thread_id.as_str();
         tracing::debug!(thread_id, "turn started with session lease");
         let turn_started = Instant::now();
 
@@ -965,7 +1031,7 @@ impl Agent {
             });
         }
         let recovering = initial.is_none();
-        let (turn_id, event_source) = if let Some(initial) = initial {
+        let turn_id = if let Some(initial) = initial {
             if let Some(turn_id) = projection.active_turn_id {
                 return Err(AgentError::UnrecoveredTurn {
                     thread_id: thread_id.to_string(),
@@ -979,12 +1045,11 @@ impl Agent {
             thread.turns.push(turn);
             thread = self.commit_thread(thread, lease.fence()).await?;
             self.record_trace(&mut trace_sequence, thread_id, &turn_id, trace);
-            (turn_id, initial.source)
+            turn_id
         } else {
-            let turn_id = projection
+            projection
                 .active_turn_id
-                .ok_or_else(|| AgentError::TurnNotFound(thread_id.to_string()))?;
-            (turn_id, None)
+                .ok_or_else(|| AgentError::TurnNotFound(thread_id.to_string()))?
         };
         tracing::info!(thread_id, turn_id, "turn started");
         on_event(TurnStreamEvent::State(TurnStateEvent::TurnStarted {
@@ -994,11 +1059,10 @@ impl Agent {
 
         let mut stats = TurnStats::default();
         let recovered = if recovering {
-            let mut abort_signal = active_turn.signal.clone();
             self.recover_pending_function_calls(
                 &mut thread,
                 &turn_id,
-                &mut abort_signal,
+                active_turn,
                 lease,
                 &mut on_event,
                 &mut trace_sequence,
@@ -1010,7 +1074,7 @@ impl Agent {
         let (mut thread, outcome) = match recovered {
             Some(outcome) => (thread, outcome),
             None => {
-                RequestDriver::new(
+                TurnExecutor::new(
                     self,
                     active_turn,
                     lease,
@@ -1018,8 +1082,8 @@ impl Agent {
                     &mut on_event,
                     &mut trace_sequence,
                     &mut stats,
-                )
-                .run(thread, event_source)
+                )?
+                .run(thread)
                 .await?
             }
         };
@@ -1144,11 +1208,11 @@ impl Agent {
         });
     }
 
-    async fn recover_pending_function_calls(
-        &self,
+    async fn recover_pending_function_calls<'a>(
+        &'a self,
         thread: &mut Thread,
         turn_id: &str,
-        abort_signal: &mut TurnAbortSignal,
+        active_turn: &mut ActiveTurnGuard<'a>,
         lease: &SessionLease,
         on_event: &mut TurnEventHandler<'_>,
         trace_sequence: &mut u64,
@@ -1249,19 +1313,11 @@ impl Agent {
                 turn_id: turn_id.to_string(),
                 call_id: call.call_id.clone(),
                 projection: ThreadProjection::from_thread(thread),
-                abort_signal: abort_signal.clone(),
+                abort_signal: active_turn.signal.clone(),
             };
             let function_started = Instant::now();
             let execution = self
-                .await_step_or_abort(
-                    self.function_registry
-                        .call(&call.name, call.arguments.clone(), context),
-                    abort_signal,
-                    thread,
-                    &thread_id,
-                    turn_id,
-                    "recovered function call",
-                )
+                .await_function(&mut active_turn.core, call, context, thread, turn_id)
                 .await?;
             self.record_metric(RuntimeMetric::FunctionCallFinished {
                 name: call.name.clone(),
@@ -1435,32 +1491,29 @@ impl Agent {
             .collect()
     }
 
-    async fn await_step_or_abort<T, F>(
-        &self,
-        future: F,
-        abort_signal: &mut TurnAbortSignal,
+    // Recovery and suspension resolution run before a model session exists.
+    async fn await_function<'a>(
+        &'a self,
+        core: &mut ExecutionCore<'a>,
+        call: &ModelFunctionCall,
+        context: FunctionContext,
         thread: &mut Thread,
-        thread_id: &str,
         turn_id: &str,
-        step: &str,
-    ) -> Result<Option<Result<T>>>
-    where
-        F: Future<Output = Result<T>> + Send,
-    {
-        // Each step owns its borrowed waits. Register abort first so a ready
-        // cancellation prevents even the first poll of a side-effecting call.
-        let mut core = ExecutionCore::new();
-        core.register(async {
-            abort_signal.wait_cancelled().await;
-            None
+    ) -> Result<Option<Result<FunctionExecution>>> {
+        let call = call.clone();
+        core.register_function(async move {
+            self.function_registry
+                .call(&call.name, call.arguments, context)
+                .await
         });
-        core.register(async move { Some(future.await) });
-        let result = core.wait().await.expect("registered abort and step");
-        if result.is_none() {
-            tracing::info!(thread_id, turn_id, step, "turn aborted by caller");
-            self.abort_turn(thread, turn_id, "turn aborted by caller".into())?;
+        match core.wait(WaitFor::Runtime).await {
+            Event::Function(result) => Ok(Some(result)),
+            Event::Abort => {
+                self.abort_turn(thread, turn_id, "turn aborted by caller".into())?;
+                Ok(None)
+            }
+            _ => unreachable!("only function and abort registered during recovery"),
         }
-        Ok(result)
     }
 
     fn emit_turn_token_usage(on_event: &mut TurnEventHandler<'_>, usage: TokenUsage) {

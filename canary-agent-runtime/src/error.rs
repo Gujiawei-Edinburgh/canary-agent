@@ -5,6 +5,9 @@ pub type Result<T> = std::result::Result<T, AgentError>;
 
 #[derive(Debug, Error)]
 pub enum AgentError {
+    #[error("interest registration failed: {0}")]
+    Interest(String),
+
     #[error("thread not found: {0}")]
     ThreadNotFound(String),
 

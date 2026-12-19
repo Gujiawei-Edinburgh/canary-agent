@@ -95,9 +95,10 @@ The runtime records refinements at the next iteration boundary without cancellin
 inference or tools. A text response completes the turn when no input is queued.
 Use `Agent::abort` for explicit cancellation. See [steering](canary-agent-runtime/doc/steering.md).
 
-Use `Agent::run_events` to listen for user input, timers, or other events
-from a host-provided source. Any event can start the turn. The same turn
-waits between events until the source closes or the turn terminates.
+Use `Agent::run` to register independent input sources and change them during
+execution. Each active thread has its own execution core. `Agent::run_events`
+accepts a single borrowed source. The first event opens the turn, which
+keeps its journal and lease between events.
 Read individual responses through the callback. See the
 [event driver](canary-agent-runtime/doc/event-driver.md).
 
@@ -165,7 +166,9 @@ context history; applications needing structured goal tracking can provide a cus
 
 | Need | Extension point |
 | --- | --- |
-| Use another model provider | Implement `ModelClient` |
+| Use a request-response provider | Implement `ModelClient` and use `Agent::new` |
+| Use a persistent model connection | Implement `LiveSessionClient` and pass a `LiveSessionDriver` to `Agent::new_with_driver` |
+| Customize model interaction | Implement [`ModelDriver`](canary-agent-runtime/doc/model-drivers.md) |
 | Add application functions | Register an `AgentFunction` or `SimpleFunction` |
 | Apply authorization or auditing around calls | Add `FunctionCallHook` implementations |
 | Store threads elsewhere | Implement `ThreadStore` |

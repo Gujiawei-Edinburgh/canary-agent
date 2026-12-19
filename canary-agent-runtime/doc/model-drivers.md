@@ -1,0 +1,92 @@
+# Model drivers and turn execution
+
+`Agent::new` wraps an existing `ModelClient` in a `RequestResponseDriver`.
+Each generation calls `stream_complete`. To supply a persistent connection,
+pass a `LiveSessionDriver` to `Agent::new_with_driver`.
+
+```rust,ignore
+let driver = Arc::new(LiveSessionDriver::new(client));
+let agent = Agent::new_with_driver(
+    config, store, driver, functions, coordinator,
+);
+```
+
+The application implements `LiveSessionClient::connect` for its provider.
+The returned `LiveSession` has independent `LiveSender` and `LiveReceiver`
+halves. The driver polls them concurrently, so a stalled write still allows
+audio output and cancellation. The adapter handles authentication, framing,
+codecs, and provider IDs. See the [in-memory adapter and tests](../src/agent_loop/driver_tests.rs).
+
+## Session lifetime
+
+Each active thread owns one ExecutionCore and starts one driver future on admission. `run_turn` closes
+the session on completion. `run` or `run_events` waits for the first source event,
+then keeps the session open across tool calls and idle waits. Each active
+thread gets independent channels and a fresh invocation of `ModelDriver::run`.
+A long-lived connection can serve multiple generations in that execution.
+
+The turn owner polls the driver, cancellation and pending tool futures.
+Dropping the execution drops them together. Hooks, context construction and
+storage commits are still awaited sequentially. A slow hook or commit can
+delay transport progress. Application callbacks should return promptly.
+
+## Driver contract
+
+1. Read `ModelCommand::Generate { id, request }` from `ModelIo::commands`.
+   Each request is a complete context projection, including committed tool
+   results. Stateful providers should map it to the changes needed on the
+   connection. Generation IDs are unique within the current execution.
+2. Emit zero or more `ModelEvent::Stream` events followed by exactly one
+   `ModelEvent::Completed` with the same ID. Only a completed response can
+   request tools. A mismatched ID fails the turn. The executor admits one
+   generation at a time and owns tool execution, limits, usage and persistence.
+3. Keep the driver running between generations. Return an error on connection
+   loss. An unexpected return closes the session. Buffered events drain first.
+   A running tool can finish and record its result before the next generation
+   fails. Recovery opens a new driver. There is no automatic transport replay.
+
+## Live input and output
+
+Drivers declare supported modalities in `ModelCapabilities`. Existing
+implementations of `accepts_input` opt into text and audio by default.
+Live adapters override `LiveSessionClient::capabilities` to opt into video
+or autonomous responses. After the first
+`RequestStarted` event, the host can call
+`agent.try_send_model_input(thread_id, ModelInput::Audio(bytes))` or send
+`ModelInput::Text` or `ModelInput::Video(bytes)`. The adapter defines the
+media encoding. Unsupported modalities are rejected. Sending confirms local
+queue admission only. The bounded
+command channel reserves space for generation. A full queue returns an error.
+The output channel applies backpressure to the driver. The request adapter
+also buffers synchronous callbacks from a single provider poll.
+
+`ModelEvent::Output` forwards audio and transcripts as
+`TurnModelEvent::SessionOutput`, including during tools and idle waits.
+Applications with exhaustive matches on `TurnModelEvent` must handle this
+variant. Session media and transcripts are transient. They neither append
+journal items nor trigger a new generation automatically. Use a host event
+or steering for a durable input, and avoid submitting the same utterance twice.
+
+## Provider-initiated generations
+
+A live driver advertising `autonomous` can emit `ModelEvent::Started { id }`
+while the turn is idle. Both explicit and provider-initiated generations
+share one counter, starting at zero. After `Generate { id: 0, .. }` completes,
+the next provider start uses ID 1. The adapter maps native IDs into this
+sequence. The runtime waits for matching stream and completion events without
+sending a duplicate request. A concurrent, unsupported or out-of-sequence
+start fails the turn. Tool calls, usage and completed responses follow the
+usual journal path. Live input frames stay transient.
+
+## Readiness
+
+The execution core indexes interests in an intrusive red-black tree. Insertion
+and removal cost O(log N). Each interest carries a second link for its FIFO
+ready list. A wake coalesces duplicates and enqueues the link in O(1).
+The owner checks a fixed number of eligible list heads and accesses the
+operation by slot. Dormant interests need no polling. The owner yields after
+a bounded number of polls without delivery.
+
+Unregistering removes pending readiness and invalidates outstanding wakers.
+The registry and live connection last for one execution. Recovery uses a
+fresh core and the committed journal. Applications reestablish their sources.

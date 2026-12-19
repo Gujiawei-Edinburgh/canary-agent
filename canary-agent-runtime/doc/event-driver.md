@@ -3,7 +3,7 @@
 Use `run_turn` for one user message. It returns the final outcome once tool
 calls and queued refinements have been processed.
 
-Use `run_events` to listen to a source. The first event opens a turn and
+Use `run` for dynamic interests or `run_events` for a single borrowed source. The first event opens a turn and
 acquires the thread lease. An external event can start work without a user
 message. The host chooses which events to deliver.
 
@@ -34,27 +34,49 @@ closes after that event or use `run_turn` for user text. An open source keeps
 the call pending. Read responses through `on_event` because normal source
 closure returns `TurnOutcome::CompletedWithoutMessage`.
 
-## Event Sources
+## Registering interests
 
-Applications register their interests, then start `run_events` once for that
-thread. For example, a user-input handler and a timer task can both send
-`AgentEvent` values into a bounded Tokio channel. Its receiver implements
-`AgentEventSource`; custom sources implement `wait()` instead. No caller
-invokes the agent again for each event. There is no polling, built-in timer
-scheduler, or automatic model invocation while idle.
+An Agent can execute multiple threads concurrently. Each active thread owns
+one ExecutionCore with a private event registry, model session and cancellation
+signal. The runtime reserves the thread ID before calling the configuration
+closure. Calling `abort` while waiting for the first event releases that
+reservation. Steering becomes available once the first input arrives.
 
 ```rust,ignore
-let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(32);
-// Move tx into the host's producers. The last sender dropping closes the source.
-let outcome = agent
-    .run_events("thread-id", serde_json::Value::Null, &mut rx, |event| {
-        println!("{event:?}");
-    })
-    .await?;
+let (user_tx, users) = tokio::sync::mpsc::channel::<AgentEvent>(32);
+let (timer_tx, timers) = tokio::sync::mpsc::channel::<AgentEvent>(8);
+// The application moves the senders into its producers.
+let outcome = agent.run(
+    "thread-id",
+    serde_json::Value::Null,
+    |interests| {
+        interests.register(users)?;
+        interests.register(timers)?;
+        Ok(())
+    },
+    |event| println!("{event:?}"),
+).await?;
 ```
 
+Each `register` returns a `Registration`. Transfer a clone of the
+`InterestHandle` to another task to add sources or call
+`interests.unregister(id)` while running. The owner processes changes
+in FIFO order. Each call confirms local queue admission. A full control
+queue (256 pending changes) or a closed execution returns an error. Removing
+a stale ID has no effect. Removal cannot retract an already delivered event.
+
+Each handle keeps the control interest open, including while there are no
+other sources. Drop all handles to allow the execution to finish after the
+last source closes. The configuration closure above drops its handle on return.
+
+A recurring `AgentEventSource` waits again after each delivery. Returning
+`Ok(None)` retires only that source. Cancellation takes priority. During
+inference and tools the core drives runtime operations and registration
+changes while leaving application inputs queued. Steering wins a tie with
+an application input when the turn parks.
+
 An event contains either user text or an external `source`, `name`, and JSON
-`payload`. All events are routed to the thread passed to `run_events`.
+`payload`. All events are routed to the thread passed to the execution.
 External observations are journaled
 and traced as external facts; the request adapter receives their structured
 envelope in a user-role message because the chat protocol has no external
@@ -65,8 +87,8 @@ wakes, not on each tool result or on steering already queued during an active
 pass. Token usage is committed when the turn parks and totals are emitted when
 it ends.
 
-Source closure completes the turn; explicit abort, failure, or suspension
-can also end it. A source that closes before the first event creates no turn.
+Closing all input and control interests completes the turn. Explicit abort,
+failure, or suspension can also end it. Closing before first input creates no turn.
 With the channel adapter, drop all senders to drain queued source events and
 then stop. Channel admission is in-memory, not a durability acknowledgment.
 Recovery and suspension resolution remain explicit host actions.

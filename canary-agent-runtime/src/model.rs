@@ -24,3 +24,6 @@ pub trait ModelClient: Send + Sync {
         on_event: &'a mut ModelStreamHandler<'a>,
     ) -> Pin<Box<dyn Future<Output = crate::Result<ModelResponse>> + Send + 'a>>;
 }
+
+mod driver;
+pub use driver::*;

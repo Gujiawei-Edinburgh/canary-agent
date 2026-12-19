@@ -199,9 +199,11 @@ version = "0.1.0"
 dependencies = [
  "canary-agent-kernel",
  "canary-agent-revision",
+ "futures-util",
  "intrusive-collections",
  "serde",
  "serde_json",
+ "slab",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

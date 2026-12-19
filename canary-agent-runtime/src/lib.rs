@@ -22,6 +22,7 @@ pub use context::{
 };
 pub use error::{AgentError, Result};
 pub use events::{AgentEvent, AgentEventSource};
+pub use execution::{InterestHandle, Registration};
 pub use functions::{
     AgentFunction, DiscardResolver, FunctionContext, FunctionDescriptor, FunctionExecution,
     FunctionLimits, FunctionOutputResolver, FunctionRecoveryPolicy, FunctionRegistry,
@@ -30,6 +31,11 @@ pub use functions::{
 pub use metrics::{
     FunctionCallOutcome, FunctionCallSkipReason, MetricStatus, MetricsRecorder,
     NoopMetricsRecorder, RuntimeMetric,
+};
+pub use model::{
+    DriverFuture, LiveReceiver, LiveSender, LiveSession, LiveSessionClient, LiveSessionDriver,
+    ModelCapabilities, ModelCommand, ModelDriver, ModelEvent, ModelInput, ModelIo, ModelOutput,
+    ModelSessionContext, RequestResponseDriver,
 };
 pub use model::{
     FunctionSpec, ModelClient, ModelContinuation, ModelDescriptor, ModelFunctionCall, ModelRequest,

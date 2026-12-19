@@ -28,3 +28,9 @@ impl AgentEventSource for mpsc::Receiver<AgentEvent> {
         Box::pin(async move { Ok(self.recv().await) })
     }
 }
+
+impl AgentEventSource for &mut dyn AgentEventSource {
+    fn wait(&mut self) -> Pin<Box<dyn Future<Output = Result<Option<AgentEvent>>> + Send + '_>> {
+        (**self).wait()
+    }
+}

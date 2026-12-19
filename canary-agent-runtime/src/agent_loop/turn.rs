@@ -1,16 +1,15 @@
-//! Request/response scheduling for a single active turn.
+//! Shared scheduling for a single active turn.
 //! Only the agent owns the session lease and finalizes the turn.
 
 mod functions;
 mod model;
-
 use super::{
-    event_fact, wait_for_work, ActiveTurnGuard, Agent, AgentError, AgentEventSource, Result,
-    SessionLease, Thread, TraceEventKind, TurnAbortSignal, TurnEventHandler, TurnId, TurnItem,
-    TurnItemKind, TurnItemSource, TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStats,
-    TurnStatus, TurnStreamEvent, TurnWake,
+    event_fact, ActiveTurnGuard, Agent, AgentError, Event, Result, SessionLease, Thread,
+    TraceEventKind, TurnEventHandler, TurnId, TurnItem, TurnItemKind, TurnItemSource,
+    TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStats, TurnStatus, TurnStreamEvent, WaitFor,
 };
 use crate::model::ModelResponse;
+use crate::{ModelEvent, ModelSessionContext};
 
 /// Limits reset when an idle turn wakes. The iteration number and token totals
 /// span the entire turn, including all of its activations.
@@ -20,30 +19,48 @@ struct Activation {
     function_calls: usize,
 }
 
-pub(super) struct RequestDriver<'a> {
-    agent: &'a Agent,
-    active: &'a ActiveTurnGuard,
+pub(super) struct TurnExecutor<'a, 'exec> {
+    agent: &'exec Agent,
+    active: &'a mut ActiveTurnGuard<'exec>,
     lease: &'a SessionLease,
     turn_id: &'a TurnId,
     on_event: &'a mut TurnEventHandler<'a>,
     trace_sequence: &'a mut u64,
     stats: &'a mut TurnStats,
-    abort: TurnAbortSignal,
+    autonomous: bool,
+    driver_failure: Option<AgentError>,
     iteration: usize,
     activation: Activation,
 }
 
-impl<'a> RequestDriver<'a> {
+impl<'a, 'exec> TurnExecutor<'a, 'exec> {
     pub(super) fn new(
-        agent: &'a Agent,
-        active: &'a ActiveTurnGuard,
+        agent: &'exec Agent,
+        active: &'a mut ActiveTurnGuard<'exec>,
         lease: &'a SessionLease,
         turn_id: &'a TurnId,
         on_event: &'a mut TurnEventHandler<'a>,
         trace_sequence: &'a mut u64,
         stats: &'a mut TurnStats,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let ingress = active.core.start_model(ModelSessionContext {
+            thread_id: active.thread_id.clone(),
+            turn_id: turn_id.clone(),
+        });
+        let mut turns = active
+            .registry
+            .lock()
+            .map_err(|_| AgentError::SessionCoordinator("active turn registry poisoned".into()))?;
+        let turn = turns
+            .get_mut(&active.thread_id)
+            .ok_or_else(|| AgentError::TurnNotActive(active.thread_id.clone()))?;
+        turn.model_input = Some(ingress);
+        drop(turns);
+        let input = active.input.clone();
+        active
+            .core
+            .steering_on(async move { input.wait_pending().await });
+        Ok(Self {
             agent,
             active,
             lease,
@@ -51,10 +68,11 @@ impl<'a> RequestDriver<'a> {
             on_event,
             trace_sequence,
             stats,
-            abort: active.signal.clone(),
+            autonomous: false,
+            driver_failure: None,
             iteration: 0,
             activation: Activation::default(),
-        }
+        })
     }
 
     fn trace(&mut self, kind: TraceEventKind) {
@@ -77,20 +95,15 @@ impl<'a> RequestDriver<'a> {
         }
     }
 
-    pub(super) async fn run(
-        mut self,
-        mut thread: Thread,
-        mut source: Option<&mut dyn AgentEventSource>,
-    ) -> Result<(Thread, TurnOutcome)> {
+    pub(super) async fn run(mut self, mut thread: Thread) -> Result<(Thread, TurnOutcome)> {
         let limits = self.agent.config.turn_execution_limits;
         let outcome = loop {
-            if self.abort.is_cancelled() {
-                self.agent.abort_turn(
-                    &mut thread,
-                    self.turn_id,
-                    "turn aborted by caller".into(),
-                )?;
+            if self.active.signal.is_cancelled() {
+                self.record_abort(&mut thread)?;
                 break Self::aborted();
+            }
+            if let Some(error) = self.driver_failure.take() {
+                break self.fail(&mut thread, error.to_string())?;
             }
             if self.activation.iterations >= limits.max_model_iterations {
                 let error = AgentError::MaxIterations(limits.max_model_iterations).to_string();
@@ -99,15 +112,17 @@ impl<'a> RequestDriver<'a> {
             }
 
             // This is the only admission boundary, including after a tool batch.
-            self.agent
-                .record_steering_inputs(
-                    &self.active.input,
-                    &mut thread,
-                    self.turn_id,
-                    self.lease,
-                    self.trace_sequence,
-                )
-                .await?;
+            if !self.autonomous {
+                self.agent
+                    .record_steering_inputs(
+                        &self.active.input,
+                        &mut thread,
+                        self.turn_id,
+                        self.lease,
+                        self.trace_sequence,
+                    )
+                    .await?;
+            }
             let response = match self.request(&mut thread).await? {
                 None => break Self::aborted(),
                 Some(Err(error)) => {
@@ -169,11 +184,11 @@ impl<'a> RequestDriver<'a> {
                 continue;
             }
 
-            let complete = source.is_none() && self.active.input.seal_if_empty()?;
+            let complete = !self.active.core.has_inputs() && self.active.input.seal_if_empty()?;
             if complete {
                 Agent::set_turn_status(&mut thread, self.turn_id, TurnStatus::Completed)?;
             }
-            if source.is_some() {
+            if self.active.core.has_inputs() {
                 Agent::apply_turn_token_usage(
                     &mut thread,
                     std::mem::take(&mut self.stats.pending_token_usage),
@@ -193,15 +208,13 @@ impl<'a> RequestDriver<'a> {
 
             // Check after committing the response. Steering queued during the
             // request continues this activation without resetting its limits.
-            if let Some(source) = source.as_deref_mut() {
-                if !self.active.input.has_pending()? {
-                    let terminal;
-                    (thread, terminal) = self.wait_for_input(thread, source).await?;
-                    if let Some(outcome) = terminal {
-                        break outcome;
-                    }
-                    self.activation = Activation::default();
+            if self.active.core.has_inputs() && !self.active.input.has_pending()? {
+                let terminal;
+                (thread, terminal) = self.wait_for_input(thread).await?;
+                if let Some(outcome) = terminal {
+                    break outcome;
                 }
+                self.activation = Activation::default();
             }
         };
         Ok((thread, outcome))
@@ -210,37 +223,59 @@ impl<'a> RequestDriver<'a> {
     async fn wait_for_input(
         &mut self,
         mut thread: Thread,
-        source: &mut dyn AgentEventSource,
     ) -> Result<(Thread, Option<TurnOutcome>)> {
         (self.on_event)(TurnStreamEvent::State(TurnStateEvent::WaitingForInput));
-        let wake = self
-            .agent
-            .await_step_or_abort(
-                wait_for_work(source, &self.active.input),
-                &mut self.abort,
-                &mut thread,
-                &self.active.thread_id,
-                self.turn_id,
-                "event readiness",
-            )
-            .await?;
-        let terminal = match wake {
-            None => Some(Self::aborted()),
-            Some(Err(error)) => Some(self.fail(&mut thread, error.to_string())?),
-            Some(Ok(TurnWake::SourceClosed)) => {
+        let terminal = match self.next_event(WaitFor::Input).await {
+            Event::Abort => {
+                self.record_abort(&mut thread)?;
+                Some(Self::aborted())
+            }
+            Event::Disconnected(error) | Event::Input(Err(error)) | Event::Steering(Err(error)) => {
+                Some(self.fail(&mut thread, error.to_string())?)
+            }
+            Event::InputsClosed => {
                 self.active.input.close("event source closed");
                 Agent::set_turn_status(&mut thread, self.turn_id, TurnStatus::Completed)?;
                 Some(TurnOutcome::CompletedWithoutMessage)
             }
-            Some(Ok(TurnWake::Steering)) => None,
-            Some(Ok(TurnWake::Event(event))) => {
+            Event::Steering(Ok(())) => {
+                let input = self.active.input.clone();
+                self.active
+                    .core
+                    .steering_on(async move { input.wait_pending().await });
+                None
+            }
+            Event::Model(ModelEvent::Started { id }) if id == self.iteration => {
+                self.autonomous = true;
+                None
+            }
+            Event::Input(Ok(event)) => {
                 let (item, trace) = event_fact(event);
                 Agent::push_turn_items(&mut thread, self.turn_id, vec![item])?;
                 thread = self.agent.commit_thread(thread, self.lease.fence()).await?;
                 self.trace(trace);
                 None
             }
+            _ => Some(self.fail(&mut thread, "unexpected completion while idle".into())?),
         };
         Ok((thread, terminal))
+    }
+
+    pub(super) async fn next_event(&mut self, scope: WaitFor) -> Event {
+        loop {
+            match self.active.core.wait(scope).await {
+                Event::Model(ModelEvent::Output(output)) => {
+                    (self.on_event)(TurnStreamEvent::Model(TurnModelEvent::SessionOutput(
+                        output,
+                    )));
+                }
+                event => return event,
+            }
+        }
+    }
+
+    pub(super) fn record_abort(&self, thread: &mut Thread) -> Result<()> {
+        self.agent
+            .abort_turn(thread, self.turn_id, "turn aborted by caller".into())
     }
 }

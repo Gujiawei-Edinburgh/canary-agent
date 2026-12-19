@@ -264,10 +264,18 @@ async fn ready_steering_leaves_a_simultaneous_source_event_queued() {
     let (sender, mut source) = mpsc::channel(1);
     sender.try_send(user("next")).unwrap();
 
+    let agent = agent_with(Arc::new(TestStore::default()), vec![]);
+    let mut core = agent.execution.core();
+    core.register_source(
+        Registration::new(),
+        Box::new(&mut source as &mut dyn AgentEventSource),
+    );
+    core.steering_on(queue.wait_pending());
     assert!(matches!(
-        wait_for_work(&mut source, &queue).await.unwrap(),
-        TurnWake::Steering
+        core.wait(WaitFor::Input).await,
+        Event::Steering(Ok(()))
     ));
+    drop(core);
     assert_eq!(source.try_recv().unwrap(), user("next"));
     assert_eq!(queue.drain().unwrap().len(), 1);
 }
@@ -299,4 +307,129 @@ async fn steering_before_parking_keeps_the_current_iteration_budget() {
             error: AgentError::MaxIterations(1).to_string()
         }
     );
+}
+
+#[tokio::test]
+async fn dynamic_registrations_are_isolated_by_execution() {
+    timeout(WAIT, async {
+        let store = Arc::new(TestStore::default());
+        let agent = agent_with(store.clone(), vec![answer("a"), answer("b"), answer("c")]);
+        let start = |id: &'static str| {
+            let agent = agent.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (idle, parked) = mpsc::unbounded_channel();
+            let task = tokio::spawn(async move {
+                agent
+                    .run(
+                        id,
+                        Value::Null,
+                        |handle| {
+                            tx.send(handle).ok().unwrap();
+                            Ok(())
+                        },
+                        |event| {
+                            if matches!(
+                                event,
+                                TurnStreamEvent::State(TurnStateEvent::WaitingForInput)
+                            ) {
+                                idle.send(()).unwrap();
+                            }
+                        },
+                    )
+                    .await
+            });
+            (rx, parked, task)
+        };
+        let (left, mut left_idle, left_task) = start("left");
+        let (right, mut right_idle, right_task) = start("right");
+        let left = left.await.unwrap();
+        let right = right.await.unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let id = left.register(rx).unwrap();
+        right.unregister(id).unwrap();
+        let (other, rx) = mpsc::channel(1);
+        right.register(rx).unwrap();
+        tx.send(user("left only")).await.unwrap();
+        other.send(user("right only")).await.unwrap();
+        left_idle.recv().await.unwrap();
+        right_idle.recv().await.unwrap();
+        left.unregister(id).unwrap();
+        tx.closed().await;
+        left.unregister(id).unwrap();
+        let (replacement, rx) = mpsc::channel(1);
+        left.register(rx).unwrap();
+        replacement.send(user("replacement")).await.unwrap();
+        left_idle.recv().await.unwrap();
+        agent.abort("right").unwrap();
+        assert!(matches!(
+            right_task.await.unwrap().unwrap(),
+            TurnOutcome::Aborted { .. }
+        ));
+        assert!(right.unregister(id).is_err());
+        drop(replacement);
+        drop(left);
+        assert_eq!(
+            left_task.await.unwrap().unwrap(),
+            TurnOutcome::CompletedWithoutMessage
+        );
+        for (thread_id, expected) in [
+            ("left", vec!["left only", "replacement"]),
+            ("right", vec!["right only"]),
+        ] {
+            let thread = store.load(thread_id).await.unwrap();
+            assert_eq!(thread.turns.len(), 1);
+            let inputs: Vec<_> = thread.turns[0]
+                .items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    TurnItemKind::UserInput { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs, expected);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn abort_before_first_input_releases_thread_without_opening_a_turn() {
+    let store = Arc::new(TestStore::default());
+    let agent = agent_with(store.clone(), vec![answer("ok")]);
+    let (started, waiting) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let agent = agent.clone();
+        async move {
+            agent
+                .run(
+                    "t",
+                    Value::Null,
+                    |handle| {
+                        started.send(handle).ok().unwrap();
+                        Ok(())
+                    },
+                    |_| panic!("no turn"),
+                )
+                .await
+        }
+    });
+    let _handle = waiting.await.unwrap();
+    assert!(matches!(
+        agent.steer("t", "before input"),
+        Err(AgentError::TurnNotActive(_))
+    ));
+    agent.abort("t").unwrap();
+    assert!(matches!(
+        timeout(WAIT, task).await.unwrap().unwrap().unwrap(),
+        TurnOutcome::Aborted { .. }
+    ));
+    assert!(matches!(
+        store.load("t").await,
+        Err(AgentError::ThreadNotFound(_))
+    ));
+    agent
+        .run_turn("t", "next", Value::Null, |_| {})
+        .await
+        .unwrap();
 }

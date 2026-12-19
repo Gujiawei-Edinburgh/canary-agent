@@ -1,124 +1,259 @@
-//! Agent-internal scheduling. The caller defines the event vocabulary and
-//! decides when a delivered event can change the conversation.
-
+//! One owner task per thread execution, from first input through idle waits.
+//! All transport and operation futures are dropped with that execution.
 mod registry;
 
-use registry::EventRegistry;
-pub(crate) use registry::Registration;
-use std::future::{poll_fn, Future};
+use crate::{
+    AgentError, AgentEvent, AgentEventSource, FunctionExecution, ModelCapabilities, ModelClient,
+    ModelCommand, ModelDescriptor, ModelDriver, ModelEvent, ModelInput, ModelIo, ModelRequest,
+    ModelSessionContext, RequestResponseDriver, Result,
+};
+use futures_util::{stream, StreamExt};
+pub use registry::Registration;
+use registry::{Class, EventRegistry};
+use std::{
+    future::{poll_fn, Future},
+    sync::Arc,
+};
+use tokio::sync::{mpsc, oneshot};
 
-/// The owner drives all operations on its own task, including futures that
-/// borrow a model callback or an input source. No detached tasks outlive it.
-pub(crate) struct ExecutionCore<'a, E> {
-    registry: EventRegistry<'a, E>,
+enum Change {
+    Add(Registration, Box<dyn AgentEventSource>),
+    Remove(Registration),
 }
 
-impl<'a, E> ExecutionCore<'a, E> {
-    pub(crate) fn new() -> Self {
-        Self {
+/// A control interest scoped to a single execution. Clones keep admission open
+/// even with zero sources. Drop the last clone to finish when all sources close.
+#[derive(Clone)]
+pub struct InterestHandle(mpsc::Sender<Change>);
+
+impl InterestHandle {
+    /// Queue a recurring source. Changes are applied in FIFO order by the owner.
+    pub fn register(&self, source: impl AgentEventSource + 'static) -> Result<Registration> {
+        let id = Registration::new();
+        self.send(Change::Add(id, Box::new(source)))?;
+        Ok(id)
+    }
+
+    /// Queue removal. An already delivered event cannot be withdrawn.
+    pub fn unregister(&self, id: Registration) -> Result<()> {
+        self.send(Change::Remove(id))
+    }
+
+    fn send(&self, change: Change) -> Result<()> {
+        self.0
+            .try_send(change)
+            .map_err(|e| AgentError::Interest(e.to_string()))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ExecutionConfig(Arc<dyn ModelDriver>);
+
+impl ExecutionConfig {
+    pub fn new(driver: Arc<dyn ModelDriver>) -> Self {
+        Self(driver)
+    }
+    pub fn request_response(client: Arc<dyn ModelClient>) -> Self {
+        Self::new(Arc::new(RequestResponseDriver::new(client)))
+    }
+    pub fn model_descriptor(&self) -> ModelDescriptor {
+        self.0.model_descriptor()
+    }
+    pub fn core<'a>(&self) -> ExecutionCore<'a> {
+        ExecutionCore {
+            driver: self.0.clone(),
+            capabilities: self.0.capabilities(),
             registry: EventRegistry::new(),
+            commands: None,
+            failure: None,
         }
-    }
-
-    pub(crate) fn register(
-        &mut self,
-        operation: impl Future<Output = E> + Send + 'a,
-    ) -> Registration {
-        self.registry.register(operation)
-    }
-
-    /// Drop the registered wait. A completed registration is harmless.
-    pub(crate) fn unregister(&mut self, id: Registration) {
-        self.registry.remove(id);
-    }
-
-    /// Deliver one event. Remaining operations survive until the next wait
-    /// or until the owner drops this scope. An empty registry returns None.
-    pub(crate) async fn wait(&mut self) -> Option<E> {
-        let (id, event) = poll_fn(|cx| self.registry.poll_ready(cx)).await?;
-        self.unregister(id);
-        Some(event)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{future::ready, time::Duration};
-    use tokio::{sync::oneshot, time::timeout};
+pub(crate) struct ModelIngress {
+    capabilities: ModelCapabilities,
+    commands: mpsc::Sender<ModelCommand>,
+}
 
-    #[tokio::test]
-    async fn one_shot_waits_preserve_priority_and_can_be_rearmed() {
-        let mut core = ExecutionCore::new();
-        assert_eq!(core.wait().await, None);
-        let first = core.register(ready(1));
-        core.register(ready(2));
-        assert_eq!(core.wait().await, Some(1));
-        core.register(ready(3));
-        core.unregister(first);
-        assert_eq!(core.wait().await, Some(2));
-        assert_eq!(core.wait().await, Some(3));
-        assert_eq!(core.wait().await, None);
+impl ModelIngress {
+    pub fn try_send(&self, input: ModelInput) -> Result<()> {
+        if !self.capabilities.supports(&input) {
+            return Err(AgentError::Model("unsupported live input modality".into()));
+        }
+        // Producers are serialized by the caller. Reserve a slot for Generate.
+        if self.commands.capacity() <= 1 {
+            return Err(AgentError::Model("live input queue full".into()));
+        }
+        self.commands
+            .try_send(ModelCommand::Input(input))
+            .map_err(|error| AgentError::Model(format!("live input unavailable: {error}")))
+    }
+}
+
+pub(crate) enum Event {
+    Abort,
+    Model(ModelEvent),
+    Function(Result<FunctionExecution>),
+    Disconnected(AgentError),
+    Steering(Result<()>),
+    Input(Result<AgentEvent>),
+    InputsClosed,
+}
+
+enum Completion {
+    Deliver(Event),
+    Control(Change),
+    DriverEnded(AgentError),
+    OutputClosed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WaitFor {
+    Runtime,
+    Input,
+}
+
+pub(crate) struct ExecutionCore<'a> {
+    driver: Arc<dyn ModelDriver>,
+    capabilities: ModelCapabilities,
+    registry: EventRegistry<'a, Completion>,
+    commands: Option<mpsc::Sender<ModelCommand>>,
+    failure: Option<AgentError>,
+}
+
+impl<'a> ExecutionCore<'a> {
+    pub fn controls(&mut self) -> InterestHandle {
+        let (tx, mut rx) = mpsc::channel(256);
+        self.registry.recurring(
+            Registration::new(),
+            Class::Control,
+            stream::poll_fn(move |cx| rx.poll_recv(cx)).map(Completion::Control),
+        );
+        InterestHandle(tx)
     }
 
-    #[tokio::test]
-    async fn removing_handles_out_of_order_preserves_priority_after_rebalancing() {
-        let mut core = ExecutionCore::new();
-        let handles: Vec<_> = (0..128).map(|i| core.register(ready(i))).collect();
-
-        for i in (0..128).rev().step_by(2) {
-            core.unregister(handles[i]);
-        }
-        core.register(ready(128));
-        core.unregister(handles[63]); // A stale handle cannot remove a new entry.
-
-        for expected in (0..=128).step_by(2) {
-            assert_eq!(core.wait().await, Some(expected));
-        }
-        assert_eq!(core.wait().await, None);
+    pub fn register_source(&mut self, id: Registration, source: Box<dyn AgentEventSource + 'a>) {
+        self.registry.recurring(
+            id,
+            Class::Input,
+            stream::unfold(source, |mut source| async move {
+                let input = source.wait().await.transpose()?;
+                Some((Completion::Deliver(Event::Input(input)), source))
+            }),
+        );
     }
 
-    #[tokio::test]
-    async fn pending_operation_survives_another_completion_and_wakes_the_owner() {
-        let (tx, rx) = oneshot::channel();
-        let mut core = ExecutionCore::new();
-        core.register(async { rx.await.unwrap() });
-        core.register(ready(1));
-        assert_eq!(core.wait().await, Some(1));
-        let sender = tokio::spawn(async move {
-            tx.send(2).unwrap();
+    pub fn register_once(&mut self, input: AgentEvent) {
+        self.registry.once(Class::Input, async move {
+            Completion::Deliver(Event::Input(Ok(input)))
         });
-        let event = timeout(Duration::from_secs(2), core.wait()).await.unwrap();
-        sender.await.unwrap();
-        assert_eq!(event, Some(2));
-        assert_eq!(core.wait().await, None);
     }
 
-    #[tokio::test]
-    async fn cancelling_a_wait_keeps_the_registration_alive() {
-        let (tx, rx) = oneshot::channel();
-        let mut core = ExecutionCore::new();
-        core.register(rx);
-        tokio::select! {
-            biased;
-            _ = core.wait() => panic!("no event is ready"),
-            () = ready(()) => {}
+    pub fn abort_on(&mut self, signal: impl Future<Output = ()> + Send + 'a) {
+        self.registry.once(Class::Abort, async move {
+            signal.await;
+            Completion::Deliver(Event::Abort)
+        });
+    }
+
+    pub fn steering_on(&mut self, signal: impl Future<Output = Result<()>> + Send + 'a) {
+        self.registry.once(Class::Steering, async move {
+            Completion::Deliver(Event::Steering(signal.await))
+        });
+    }
+
+    pub fn has_inputs(&self) -> bool {
+        self.registry.has_inputs()
+    }
+
+    pub fn start_model(&mut self, context: ModelSessionContext) -> ModelIngress {
+        let (commands, rx) = mpsc::channel(32);
+        let (events, mut output) = mpsc::channel(64);
+        let io = ModelIo {
+            context,
+            commands: rx,
+            events,
+        };
+        let driver = self.driver.clone();
+        let (stop, mut stopped) = oneshot::channel();
+        self.registry.once(Class::Runtime, async move {
+            let error = driver
+                .run(io)
+                .await
+                .err()
+                .unwrap_or_else(|| AgentError::Model("model driver closed".into()));
+            let _ = stop.send(());
+            Completion::DriverEnded(error)
+        });
+        // Preserve all buffered deltas and usage ahead of EOF.
+        self.registry.recurring(
+            Registration::new(),
+            Class::Runtime,
+            stream::poll_fn(move |cx| {
+                // A custom driver can leave sender clones behind. Stop accepting
+                // writes when run() ends even if a clone is still alive.
+                if !output.is_closed() && std::pin::Pin::new(&mut stopped).poll(cx).is_ready() {
+                    output.close();
+                }
+                output.poll_recv(cx)
+            })
+            .map(|event| Completion::Deliver(Event::Model(event)))
+            .chain(stream::once(async { Completion::OutputClosed })),
+        );
+        self.commands = Some(commands.clone());
+        ModelIngress {
+            commands,
+            capabilities: self.capabilities,
         }
-        tx.send(7).unwrap();
-        assert_eq!(core.wait().await, Some(Ok(7)));
     }
 
-    #[tokio::test]
-    async fn unregister_and_drop_release_outstanding_waits() {
-        let (a, first) = oneshot::channel::<()>();
-        let (b, second) = oneshot::channel::<()>();
-        let mut core = ExecutionCore::new();
-        let id = core.register(first);
-        core.register(second);
-        core.unregister(id);
-        assert!(a.is_closed());
-        assert!(!b.is_closed());
-        drop(core);
-        assert!(b.is_closed());
+    pub fn generate(&self, id: usize, request: ModelRequest) -> Result<()> {
+        self.commands
+            .as_ref()
+            .expect("model started")
+            .try_send(ModelCommand::Generate { id, request })
+            .map_err(|e| AgentError::Model(format!("cannot submit generation: {e}")))
+    }
+
+    pub fn register_function(
+        &mut self,
+        function: impl Future<Output = Result<FunctionExecution>> + Send + 'a,
+    ) {
+        self.registry.once(Class::Runtime, async move {
+            Completion::Deliver(Event::Function(function.await))
+        });
+    }
+
+    pub async fn wait(&mut self, scope: WaitFor) -> Event {
+        loop {
+            let completion = poll_fn(|cx| {
+                self.registry
+                    .poll_ready(cx, matches!(scope, WaitFor::Input))
+            })
+            .await;
+            match completion {
+                Some(Completion::Control(Change::Add(id, source))) => {
+                    self.register_source(id, source)
+                }
+                Some(Completion::Control(Change::Remove(id))) => self.registry.remove(id),
+                Some(Completion::DriverEnded(error)) => self.failure = Some(error),
+                Some(Completion::OutputClosed) => {
+                    return Event::Disconnected(
+                        self.failure
+                            .take()
+                            .unwrap_or_else(|| AgentError::Model("model output closed".into())),
+                    )
+                }
+                Some(Completion::Deliver(Event::Model(ModelEvent::Started { .. })))
+                    if !self.capabilities.autonomous =>
+                {
+                    return Event::Disconnected(AgentError::Model(
+                        "autonomous generation unsupported".into(),
+                    ));
+                }
+                Some(Completion::Deliver(event)) => return event,
+                None => return Event::InputsClosed,
+            }
+        }
     }
 }

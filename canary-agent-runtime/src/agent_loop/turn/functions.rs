@@ -1,4 +1,4 @@
-use super::{Agent, RequestDriver};
+use super::{Agent, Event, TurnExecutor};
 use crate::{
     AgentError, FunctionCallHookContext, FunctionCallHookResult, FunctionCallOutcome,
     FunctionCallSkipReason, FunctionContext, FunctionExecution, ModelFunctionCall, Result,
@@ -22,7 +22,7 @@ fn output_item(call: &ModelFunctionCall, result: ToolResult) -> TurnItem {
     )
 }
 
-impl RequestDriver<'_> {
+impl TurnExecutor<'_, '_> {
     pub(super) async fn execute_batch(
         &mut self,
         mut thread: Thread,
@@ -125,22 +125,34 @@ impl RequestDriver<'_> {
                     turn_id: self.turn_id.clone(),
                     call_id: call_id.clone(),
                     projection: hook_context.projection.clone(),
-                    abort_signal: self.abort.clone(),
+                    abort_signal: self.active.signal.clone(),
                 };
-                self.agent
-                    .await_step_or_abort(
-                        self.agent.function_registry.call(
-                            &call.name,
-                            call.arguments.clone(),
-                            context,
-                        ),
-                        &mut self.abort,
-                        &mut thread,
-                        &self.active.thread_id,
-                        self.turn_id,
-                        "function call",
-                    )
-                    .await?
+                let registry = &self.agent.function_registry;
+                let function = call.name.clone();
+                let args = call.arguments.clone();
+                self.active.core.register_function(async move {
+                    registry.call(&function, args, context).await
+                });
+                loop {
+                    match self.next_event(super::WaitFor::Runtime).await {
+                        Event::Function(result) => break Some(result),
+                        Event::Abort => {
+                            self.record_abort(&mut thread)?;
+                            break None;
+                        }
+                        // A transport failure must not discard the result of
+                        // an already admitted external action.
+                        Event::Disconnected(error) => self.driver_failure = Some(error),
+                        Event::Input(_) | Event::InputsClosed | Event::Steering(_) => {
+                            unreachable!("input disabled during tool execution")
+                        }
+                        Event::Model(_) => {
+                            self.driver_failure = Some(AgentError::Model(
+                                "unexpected generation during tool execution".into(),
+                            ));
+                        }
+                    }
+                }
             }
             Err(error) => Some(Err(error)),
         };
