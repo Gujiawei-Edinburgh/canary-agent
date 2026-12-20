@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "canary-agent-kernel",
+    "canary-agent-host-channel",
     "canary-agent-runtime",
     "canary-agent-tools",
     "canary-agent-openai",

@@ -1,0 +1,109 @@
+syntax = "proto3";
+
+package canary.agent.host.v1;
+
+// One message exchanged between hosts. Senders must set a body.
+message AgentHostMessage {
+  // Shared host conversation key. Empty selects the endpoint's default
+  // conversation. Each host maps this key to its own local state.
+  string conversation_id = 2;
+
+  oneof body {
+    Transcript transcript = 1;
+    Delegation delegation = 10;
+    DelegationAccepted delegation_accepted = 11;
+    DelegationProgress delegation_progress = 12;
+    CancelDelegation cancel_delegation = 13;
+    DelegationResult delegation_result = 14;
+    InteractionRequest interaction_request = 20;
+    InteractionResponse interaction_response = 21;
+    Notification notification = 30;
+  }
+}
+
+// A transcription update. Hosts decide how to buffer or act on updates.
+message Transcript {
+  string text = 1;
+  bool finalized = 2;
+}
+
+// The requesting host assigns a fresh ID unique across both hosts within
+// the conversation. All subsequent messages about this task echo that ID.
+message Delegation {
+  string delegation_id = 1;
+  string task = 2;
+}
+
+// The peer has taken responsibility for the task.
+message DelegationAccepted {
+  string delegation_id = 1;
+}
+
+message DelegationProgress {
+  string delegation_id = 1;
+  string text = 2;
+}
+
+// A request to stop one task. Only the executing host declares its outcome.
+message CancelDelegation {
+  string delegation_id = 1;
+  string reason = 2;
+}
+
+// Exactly one terminal outcome per delegation. A host can reject a task
+// before accepting it. Cancellation may race successful completion.
+message DelegationResult {
+  string delegation_id = 1;
+  oneof outcome {
+    DelegationOutput completed = 2;
+    DelegationFailure failed = 3;
+    string cancelled = 4;
+    string rejected = 5;
+  }
+}
+
+// An empty output represents successful completion without a user message.
+message DelegationOutput {
+  string text = 1;
+  repeated Artifact artifacts = 2;
+}
+
+// A host-resolvable reference. Hosts control access to the contents.
+message Artifact {
+  string uri = 1;
+  string media_type = 2;
+  string name = 3;
+}
+
+message DelegationFailure {
+  string code = 1;
+  string message = 2;
+}
+
+// A task can need several independent interactions. The asking host assigns
+// a fresh interaction_id for each question or proposed action within the task.
+message InteractionRequest {
+  string delegation_id = 1;
+  string interaction_id = 2;
+  oneof prompt {
+    string question = 3;
+    string approval_request = 4;
+  }
+}
+
+message InteractionResponse {
+  string delegation_id = 1;
+  string interaction_id = 2;
+  oneof reply {
+    string answer = 3;
+    // Explicit false means denied. An absent reply is invalid.
+    bool approved = 4;
+    // The user dismissed the prompt without answering.
+    string dismissed = 5;
+  }
+}
+
+// Unsolicited information independent of any delegated task.
+message Notification {
+  string text = 1;
+}
