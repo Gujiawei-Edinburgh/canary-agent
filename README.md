@@ -166,6 +166,7 @@ context history; applications needing structured goal tracking can provide a cus
 
 | Need | Extension point |
 | --- | --- |
+| Handle peer messages and supervise local Agent threads | Implement [`AgentRole` and run an `AgentHost`](canary-agent-host/README.md) |
 | Exchange transcripts, delegate tasks and report results between hosts | Bind two endpoints on [`InProcAgentHostChannel`](canary-agent-host-channel/README.md) |
 | Use a request-response provider | Implement `ModelClient` and use `Agent::new` |
 | Use a persistent model connection | Implement `LiveSessionClient` and pass a `LiveSessionDriver` to `Agent::new_with_driver` |

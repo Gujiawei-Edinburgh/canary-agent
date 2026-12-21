@@ -134,6 +134,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "canary-agent-host"
+version = "0.1.0"
+dependencies = [
+ "canary-agent-host-channel",
+ "canary-agent-kernel",
+ "canary-agent-runtime",
+ "canary-agent-store-json",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "canary-agent-host-channel"
 version = "0.1.0"
 dependencies = [
