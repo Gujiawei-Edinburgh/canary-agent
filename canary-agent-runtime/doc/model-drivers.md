@@ -47,18 +47,21 @@ delay transport progress. Application callbacks should return promptly.
 
 ## Live input and output
 
-Drivers declare supported modalities in `ModelCapabilities`. Existing
-implementations of `accepts_input` opt into text and audio by default.
-Live adapters override `LiveSessionClient::capabilities` to opt into video
-or autonomous responses. After the first
-`RequestStarted` event, the host can call
-`agent.try_send_model_input(thread_id, ModelInput::Audio(bytes))` or send
-`ModelInput::Text` or `ModelInput::Video(bytes)`. The adapter defines the
-media encoding. Unsupported modalities are rejected. Sending confirms local
-queue admission only. The bounded
-command channel reserves space for generation. A full queue returns an error.
-The output channel applies backpressure to the driver. The request adapter
-also buffers synchronous callbacks from a single provider poll.
+Register a bounded `mpsc::Receiver<UserInput>` through
+`InterestHandle::register_input` during `Agent::run` or later using a cloned
+handle. Send `UserInput::Text`, `UserInput::Audio` or `UserInput::Video` on
+the corresponding sender. Text starts or wakes a turn. During a generation
+or tool call, the Agent queues text for the next iteration boundary. In both
+cases it commits text to the journal before generating from that input.
+
+The execution core checks media against the driver's `ModelCapabilities`.
+Audio and video frames can reach a live session during generation, tool
+execution or idle waits. The adapter defines the encoding. Frames before
+the first turn, unsupported media and full queues produce
+`TurnStateEvent::InputRejected`. A successful channel send confirms local
+queue admission only. The bounded command channel reserves space for
+generation. The output channel applies backpressure to the driver. The
+request adapter also buffers synchronous callbacks from a single provider poll.
 
 `ModelEvent::Output` forwards audio and transcripts as
 `TurnModelEvent::SessionOutput`, including during tools and idle waits.

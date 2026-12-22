@@ -1,6 +1,6 @@
 use crate::Result;
 use canary_agent_host_channel::{AgentHostMessage, Delegation};
-use canary_agent_runtime::{InterestHandle, ModelInput, SuspensionResolution};
+use canary_agent_runtime::{InterestHandle, SuspensionResolution};
 use serde_json::Value;
 
 /// A stateful message handler. Return an empty vector to buffer or ignore a
@@ -39,10 +39,6 @@ pub enum HostAction {
     },
     Abort {
         thread_id: String,
-    },
-    ModelInput {
-        thread_id: String,
-        input: ModelInput,
     },
     Recover {
         thread_id: String,

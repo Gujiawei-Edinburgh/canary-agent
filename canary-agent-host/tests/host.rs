@@ -1,13 +1,12 @@
-use canary_agent_host::{AgentHost, AgentRole, HostAction, HostEvent};
+use canary_agent_host::{AgentHost, AgentRole, HostAction, HostEvent, HostObservation};
 use canary_agent_host_channel::{
     agent_host_message::Body, delegation_result::Outcome, AgentHostChannel, AgentHostMessage,
     CancelDelegation, Delegation, InProcAgentHostChannel, Notification, Transcript,
 };
 use canary_agent_kernel::{ChatMessage, Suspension, SuspensionKind, TurnStatus};
 use canary_agent_runtime::{
-    model::ModelStreamHandler, Agent, AgentConfig, AgentEvent, FunctionRegistry,
-    LocalSessionCoordinator, ModelClient, ModelDescriptor, ModelRequest, ModelResponse,
-    ThreadStore, TurnOutcome,
+    model::ModelStreamHandler, Agent, AgentConfig, FunctionRegistry, LocalSessionCoordinator,
+    ModelClient, ModelDescriptor, ModelRequest, ModelResponse, ThreadStore, TurnOutcome,
 };
 use canary_agent_store_json::JsonFileThreadStore;
 use serde_json::Value;
@@ -166,7 +165,7 @@ async fn role_steering_waits_for_the_next_iteration_without_blocking_messages() 
         let (recorded, mut receipts) = mpsc::unbounded_channel();
         let host = AgentHost::new(h.agent, TestRole::default(), channel.bind().unwrap())
             .with_observer(move |id, event| {
-                if let HostEvent::SteeringRecorded { .. } = event {
+                if let HostObservation::SteeringRecorded { .. } = event {
                     recorded.send(id.to_owned()).unwrap();
                 }
             });
@@ -261,30 +260,25 @@ async fn shutdown_drains_owned_work_and_persists_abort_before_returning() {
         let channel = InProcAgentHostChannel::new(1);
         let peer = channel.bind().unwrap();
         let (input, events) = mpsc::channel(1);
-        let host = AgentHost::new(
+        let mut host = AgentHost::new(
             h.agent.clone(),
             TestRole::default(),
             channel.bind().unwrap(),
         )
-        .with_startup_action(HostAction::Run {
-            thread_id: "watch".into(),
-            metadata: Value::Null,
-            configure: Box::new(move |interests| {
-                interests.register(events)?;
-                Ok(())
-            }),
-        })
         .with_observer(|_, event| {
-            if let HostEvent::Finished(result) = event {
+            if let HostObservation::Finished(result) = event {
                 assert!(matches!(result, Ok(TurnOutcome::Aborted { .. })));
             }
         });
         let shutdown = host.shutdown_handle();
+        let handle = host.handle("watch");
         let run = tokio::spawn(host.run());
-        input
-            .send(AgentEvent::User { text: "go".into() })
-            .await
-            .unwrap();
+        let (unused, source) = mpsc::channel(1);
+        let id = handle.submit(source).await.unwrap();
+        handle.unregister(id).unwrap();
+        unused.closed().await;
+        handle.submit(events).await.unwrap();
+        input.send(HostEvent::Text("go".into())).await.unwrap();
         let Request(_, response) = h.requests.recv().await.unwrap();
         shutdown.shutdown();
         run.await.unwrap().unwrap();
@@ -336,7 +330,8 @@ async fn stale_reply_does_not_break_delegation_across_suspension() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let host = AgentHost::new(agent, TestRole::default(), channel.bind().unwrap())
             .with_observer(move |_, event| {
-                if let HostEvent::Finished(Ok(TurnOutcome::Suspended { suspension })) = event {
+                if let HostObservation::Finished(Ok(TurnOutcome::Suspended { suspension })) = event
+                {
                     tx.send(suspension.id).unwrap();
                 }
             });
@@ -420,7 +415,7 @@ async fn two_hosts_use_separate_agents_for_delegation_and_presentation() {
         let requester = AgentHost::new(frontend.agent, Requester, channel.bind().unwrap())
             .with_startup_action(HostAction::SendMessage(task("remote")))
             .with_observer(move |_, event| {
-                if let HostEvent::Finished(result) = event {
+                if let HostObservation::Finished(result) = event {
                     tx.send(result.unwrap()).unwrap();
                 }
             });

@@ -1,11 +1,12 @@
 //! One owner task per thread execution, from first input through idle waits.
 //! All transport and operation futures are dropped with that execution.
 mod registry;
+use crate::model::ModelInput;
 
 use crate::{
     AgentError, AgentEvent, AgentEventSource, FunctionExecution, ModelCapabilities, ModelClient,
-    ModelCommand, ModelDescriptor, ModelDriver, ModelEvent, ModelInput, ModelIo, ModelRequest,
-    ModelSessionContext, RequestResponseDriver, Result,
+    ModelCommand, ModelDescriptor, ModelDriver, ModelEvent, ModelIo, ModelRequest,
+    ModelSessionContext, RequestResponseDriver, Result, UserInput,
 };
 use futures_util::{stream, StreamExt};
 pub use registry::Registration;
@@ -17,6 +18,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 enum Change {
+    Input(Registration, mpsc::Receiver<UserInput>),
     Add(Registration, Box<dyn AgentEventSource>),
     Remove(Registration),
 }
@@ -31,6 +33,14 @@ impl InterestHandle {
     pub fn register(&self, source: impl AgentEventSource + 'static) -> Result<Registration> {
         let id = Registration::new();
         self.send(Change::Add(id, Box::new(source)))?;
+        Ok(id)
+    }
+
+    /// Register a bounded source of user input. The Agent owns admission,
+    /// journal ordering and the decision to use live media.
+    pub fn register_input(&self, input: mpsc::Receiver<UserInput>) -> Result<Registration> {
+        let id = Registration::new();
+        self.send(Change::Input(id, input))?;
         Ok(id)
     }
 
@@ -70,27 +80,8 @@ impl ExecutionConfig {
     }
 }
 
-pub(crate) struct ModelIngress {
-    capabilities: ModelCapabilities,
-    commands: mpsc::Sender<ModelCommand>,
-}
-
-impl ModelIngress {
-    pub fn try_send(&self, input: ModelInput) -> Result<()> {
-        if !self.capabilities.supports(&input) {
-            return Err(AgentError::Model("unsupported live input modality".into()));
-        }
-        // Producers are serialized by the caller. Reserve a slot for Generate.
-        if self.commands.capacity() <= 1 {
-            return Err(AgentError::Model("live input queue full".into()));
-        }
-        self.commands
-            .try_send(ModelCommand::Input(input))
-            .map_err(|error| AgentError::Model(format!("live input unavailable: {error}")))
-    }
-}
-
 pub(crate) enum Event {
+    UserInput(UserInput),
     Abort,
     Model(ModelEvent),
     Function(Result<FunctionExecution>),
@@ -166,7 +157,7 @@ impl<'a> ExecutionCore<'a> {
         self.registry.has_inputs()
     }
 
-    pub fn start_model(&mut self, context: ModelSessionContext) -> ModelIngress {
+    pub fn start_model(&mut self, context: ModelSessionContext) {
         let (commands, rx) = mpsc::channel(32);
         let (events, mut output) = mpsc::channel(64);
         let io = ModelIo {
@@ -200,11 +191,29 @@ impl<'a> ExecutionCore<'a> {
             .map(|event| Completion::Deliver(Event::Model(event)))
             .chain(stream::once(async { Completion::OutputClosed })),
         );
-        self.commands = Some(commands.clone());
-        ModelIngress {
-            commands,
-            capabilities: self.capabilities,
+        self.commands = Some(commands);
+    }
+
+    pub fn audio(&self, frame: Vec<u8>) -> Result<()> {
+        self.media(ModelInput::Audio(frame))
+    }
+
+    pub fn video(&self, frame: Vec<u8>) -> Result<()> {
+        self.media(ModelInput::Video(frame))
+    }
+
+    fn media(&self, input: ModelInput) -> Result<()> {
+        if !self.capabilities.supports(&input) {
+            return Err(AgentError::Model("unsupported live input modality".into()));
         }
+        let commands = self.commands.as_ref().expect("model started");
+        // The owner serializes all sends. Keep one slot for generation.
+        if commands.capacity() <= 1 {
+            return Err(AgentError::Model("live input queue full".into()));
+        }
+        commands
+            .try_send(ModelCommand::Input(input))
+            .map_err(|error| AgentError::Model(format!("live input unavailable: {error}")))
     }
 
     pub fn generate(&self, id: usize, request: ModelRequest) -> Result<()> {
@@ -232,6 +241,15 @@ impl<'a> ExecutionCore<'a> {
             })
             .await;
             match completion {
+                Some(Completion::Control(Change::Input(id, mut input))) => {
+                    // User input must remain live during tools and inference.
+                    self.registry.recurring(
+                        id,
+                        Class::User,
+                        stream::poll_fn(move |cx| input.poll_recv(cx))
+                            .map(|item| Completion::Deliver(Event::UserInput(item))),
+                    );
+                }
                 Some(Completion::Control(Change::Add(id, source))) => {
                     self.register_source(id, source)
                 }

@@ -6,7 +6,9 @@ mod role;
 use canary_agent_host_channel::ChannelError;
 use canary_agent_runtime::{AgentError, TurnOutcome, TurnStreamEvent};
 
-pub use host::{AgentHost, ShutdownHandle};
+/// Local user input. The Agent decides how to process each event.
+pub use canary_agent_runtime::UserInput as HostEvent;
+pub use host::{AgentHost, AgentHostHandle, ShutdownHandle};
 pub use role::{AgentRole, HostAction};
 
 pub type Result<T> = std::result::Result<T, HostError>;
@@ -23,7 +25,7 @@ pub enum HostError {
 
 /// Local observations. These never go to the peer automatically.
 #[derive(Debug)]
-pub enum HostEvent {
+pub enum HostObservation {
     Agent(TurnStreamEvent),
     Finished(canary_agent_runtime::Result<TurnOutcome>),
     SteeringRecorded { input_id: String },

@@ -1,5 +1,6 @@
 use super::tests::{test_registry, TestStore};
 use super::*;
+use crate::model::ModelInput;
 use crate::{
     DriverFuture, LiveReceiver, LiveSender, LiveSession, LiveSessionClient, LiveSessionDriver,
     ModelCommand, ModelDescriptor, ModelEvent, ModelSessionContext,
@@ -115,28 +116,28 @@ async fn live_session_reuses_transport_across_tools_and_idle_input() {
     timeout(WAIT, async {
         let mut h = Harness::new();
         let agent = h.agent.clone();
-        let (input, mut source) = mpsc::channel(1);
+        let (input, source) = mpsc::channel(1);
         let (idle, mut parked) = mpsc::unbounded_channel();
         let (audio, mut heard) = mpsc::unbounded_channel();
         let run = tokio::spawn(async move {
             agent
-                .run_events("t", Value::Null, &mut source, |event| match event {
-                    TurnStreamEvent::State(TurnStateEvent::WaitingForInput) => {
-                        idle.send(()).unwrap()
-                    }
-                    TurnStreamEvent::Model(TurnModelEvent::SessionOutput(output)) => {
-                        audio.send(output).unwrap()
-                    }
-                    _ => {}
-                })
+                .run(
+                    "t",
+                    Value::Null,
+                    |handle| handle.register_input(source).map(drop),
+                    |event| match event {
+                        TurnStreamEvent::State(TurnStateEvent::WaitingForInput) => {
+                            idle.send(()).unwrap()
+                        }
+                        TurnStreamEvent::Model(TurnModelEvent::SessionOutput(output)) => {
+                            audio.send(output).unwrap()
+                        }
+                        _ => {}
+                    },
+                )
                 .await
         });
-        input
-            .send(AgentEvent::User {
-                text: "hello".into(),
-            })
-            .await
-            .unwrap();
+        input.send(UserInput::Text("hello".into())).await.unwrap();
         h.generate(0).await;
         h.output
             .send(ModelEvent::Completed {
@@ -158,9 +159,7 @@ async fn live_session_reuses_transport_across_tools_and_idle_input() {
         ));
         h.output.send(answer(1)).await.unwrap();
         parked.recv().await.unwrap();
-        h.agent
-            .try_send_model_input("t", ModelInput::Audio(vec![1]))
-            .unwrap();
+        input.send(UserInput::Audio(vec![1])).await.unwrap();
         assert!(matches!(
             h.commands.recv().await,
             Some(ModelCommand::Input(ModelInput::Audio(_)))
@@ -174,12 +173,7 @@ async fn live_session_reuses_transport_across_tools_and_idle_input() {
             .await
             .unwrap();
         assert_eq!(heard.recv().await.unwrap(), output);
-        input
-            .send(AgentEvent::User {
-                text: "next".into(),
-            })
-            .await
-            .unwrap();
+        input.send(UserInput::Text("next".into())).await.unwrap();
         h.generate(2).await;
         h.output.send(answer(2)).await.unwrap();
         parked.recv().await.unwrap();
@@ -196,26 +190,102 @@ async fn live_session_reuses_transport_across_tools_and_idle_input() {
 }
 
 #[tokio::test]
+async fn registered_text_is_journaled_at_the_boundary_even_on_a_live_session() {
+    timeout(WAIT, async {
+        let mut h = Harness::new();
+        let agent = h.agent.clone();
+        let (input, source) = mpsc::channel(4);
+        let (rejected, mut errors) = mpsc::unbounded_channel();
+        let run = tokio::spawn(async move {
+            agent
+                .run(
+                    "t",
+                    Value::Null,
+                    |handle| handle.register_input(source).map(drop),
+                    |event| {
+                        if let TurnStreamEvent::State(TurnStateEvent::InputRejected { reason }) =
+                            event
+                        {
+                            rejected.send(reason).unwrap();
+                        }
+                    },
+                )
+                .await
+        });
+
+        input.send(UserInput::Audio(vec![0])).await.unwrap();
+        assert_eq!(
+            errors.recv().await.unwrap(),
+            "media requires an active turn"
+        );
+        assert!(matches!(
+            h.store.load("t").await,
+            Err(AgentError::ThreadNotFound(_))
+        ));
+        input.send(UserInput::Text("first".into())).await.unwrap();
+        h.generate(0).await;
+        input.send(UserInput::Text("second".into())).await.unwrap();
+        // The frame follows the text on the same FIFO. Only the frame can
+        // reach the live adapter before this generation completes.
+        input.send(UserInput::Audio(vec![1])).await.unwrap();
+        assert!(matches!(
+            h.commands.recv().await,
+            Some(ModelCommand::Input(ModelInput::Audio(_)))
+        ));
+        let before = h.store.load("t").await.unwrap();
+        assert!(!before.turns[0].items.iter().any(
+            |item| matches!(&item.kind, TurnItemKind::UserInput { text, .. } if text == "second")
+        ));
+
+        h.output.send(answer(0)).await.unwrap();
+        let request = h.generate(1).await;
+        assert!(matches!(request.messages.last(),
+            Some(canary_agent_kernel::ChatMessage::User { content }) if content == "second"));
+        let after = h.store.load("t").await.unwrap();
+        let texts: Vec<_> = after.turns[0]
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                TurnItemKind::UserInput { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["first", "second"]);
+        h.output.send(answer(1)).await.unwrap();
+        drop(input);
+        run.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn blocked_send_does_not_block_receive_or_abort() {
     timeout(WAIT, async {
         let mut h = Harness::new();
         let agent = h.agent.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
+        let (input, source) = mpsc::channel(1);
+        input.try_send(UserInput::Text("hello".into())).unwrap();
         let run = tokio::spawn(async move {
             agent
-                .run_turn("t", "hello", Value::Null, |event| {
-                    if let TurnStreamEvent::Model(TurnModelEvent::SessionOutput(output)) = event {
-                        tx.send(output).unwrap();
-                    }
-                })
+                .run(
+                    "t",
+                    Value::Null,
+                    |handle| handle.register_input(source).map(drop),
+                    |event| {
+                        if let TurnStreamEvent::Model(TurnModelEvent::SessionOutput(output)) = event
+                        {
+                            tx.send(output).unwrap();
+                        }
+                    },
+                )
                 .await
         });
         h.generate(0).await;
         // A single-slot transport, with no reader until the turn ends.
         for _ in 0..3 {
-            h.agent
-                .try_send_model_input("t", ModelInput::Audio(vec![1]))
-                .unwrap();
+            input.send(UserInput::Audio(vec![1])).await.unwrap();
         }
         while h.commands.is_empty() {
             tokio::task::yield_now().await;
@@ -449,11 +519,15 @@ async fn autonomous_responses_require_capability_and_next_generation_id() {
                 autonomous: enabled, video: enabled, ..crate::ModelCapabilities::LIVE
             });
             let agent = h.agent.clone();
-            let (input, mut source) = mpsc::channel(1);
-            input.try_send(AgentEvent::User { text: "hello".into() }).unwrap();
+            let (input, source) = mpsc::channel(1);
+            input.try_send(UserInput::Text("hello".into())).unwrap();
+            let (rejected, mut errors) = mpsc::unbounded_channel();
             let (idle, mut parked) = mpsc::unbounded_channel();
             let run = tokio::spawn(async move {
-                agent.run_events("t", Value::Null, &mut source, |event| {
+                agent.run("t", Value::Null, |handle| handle.register_input(source).map(drop), |event| {
+                    if let TurnStreamEvent::State(TurnStateEvent::InputRejected {ref reason}) = event {
+                        rejected.send(reason.clone()).unwrap();
+                    }
                     if matches!(event, TurnStreamEvent::State(TurnStateEvent::WaitingForInput)) {
                         idle.send(()).unwrap();
                     }
@@ -462,9 +536,10 @@ async fn autonomous_responses_require_capability_and_next_generation_id() {
             h.generate(0).await;
             h.output.send(answer(0)).await.unwrap();
             parked.recv().await.unwrap();
-            let sent = h.agent.try_send_model_input("t", ModelInput::Video(vec![7]));
-            assert_eq!(sent.is_ok(), enabled);
-            if enabled {
+            input.send(UserInput::Video(vec![7])).await.unwrap();
+            if !enabled {
+                assert!(errors.recv().await.unwrap().contains("unsupported"));
+            } else {
                 assert!(matches!(h.commands.recv().await, Some(ModelCommand::Input(ModelInput::Video(bytes))) if bytes == [7]));
             }
             h.output.send(ModelEvent::Started { id }).await.unwrap();

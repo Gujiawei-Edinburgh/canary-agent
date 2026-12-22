@@ -3,6 +3,15 @@ use serde_json::Value;
 use std::{future::Future, pin::Pin};
 use tokio::sync::mpsc;
 
+/// Local input from a registered producer. The Agent journals text and
+/// decides whether the current execution can accept transient media.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UserInput {
+    Text(String),
+    Audio(Vec<u8>),
+    Video(Vec<u8>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     User {

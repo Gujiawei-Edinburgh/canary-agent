@@ -21,7 +21,7 @@ pub use context::{
     ContextBuildOutput, ContextBuilder, ContextCompactor, OversizedGroupPolicy, TokenEstimator,
 };
 pub use error::{AgentError, Result};
-pub use events::{AgentEvent, AgentEventSource};
+pub use events::{AgentEvent, AgentEventSource, UserInput};
 pub use execution::{InterestHandle, Registration};
 pub use functions::{
     AgentFunction, DiscardResolver, FunctionContext, FunctionDescriptor, FunctionExecution,
@@ -34,7 +34,7 @@ pub use metrics::{
 };
 pub use model::{
     DriverFuture, LiveReceiver, LiveSender, LiveSession, LiveSessionClient, LiveSessionDriver,
-    ModelCapabilities, ModelCommand, ModelDriver, ModelEvent, ModelInput, ModelIo, ModelOutput,
+    ModelCapabilities, ModelCommand, ModelDriver, ModelEvent, ModelIo, ModelOutput,
     ModelSessionContext, RequestResponseDriver,
 };
 pub use model::{

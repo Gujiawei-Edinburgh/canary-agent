@@ -143,8 +143,13 @@ impl TurnExecutor<'_, '_> {
                         // A transport failure must not discard the result of
                         // an already admitted external action.
                         Event::Disconnected(error) => self.driver_failure = Some(error),
-                        Event::Input(_) | Event::InputsClosed | Event::Steering(_) => {
-                            unreachable!("input disabled during tool execution")
+                        Event::Input(_)
+                        | Event::UserInput(_)
+                        | Event::InputsClosed
+                        | Event::Steering(_) => {
+                            unreachable!(
+                                "user input handled by next_event, other input waits until idle"
+                            )
                         }
                         Event::Model(_) => {
                             self.driver_failure = Some(AgentError::Model(

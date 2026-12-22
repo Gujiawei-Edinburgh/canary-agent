@@ -9,7 +9,7 @@ use super::{
     TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStats, TurnStatus, TurnStreamEvent, WaitFor,
 };
 use crate::model::ModelResponse;
-use crate::{ModelEvent, ModelSessionContext};
+use crate::{AgentEvent, ModelEvent, ModelSessionContext, UserInput};
 
 /// Limits reset when an idle turn wakes. The iteration number and token totals
 /// span the entire turn, including all of its activations.
@@ -42,25 +42,16 @@ impl<'a, 'exec> TurnExecutor<'a, 'exec> {
         on_event: &'a mut TurnEventHandler<'a>,
         trace_sequence: &'a mut u64,
         stats: &'a mut TurnStats,
-    ) -> Result<Self> {
-        let ingress = active.core.start_model(ModelSessionContext {
+    ) -> Self {
+        active.core.start_model(ModelSessionContext {
             thread_id: active.thread_id.clone(),
             turn_id: turn_id.clone(),
         });
-        let mut turns = active
-            .registry
-            .lock()
-            .map_err(|_| AgentError::SessionCoordinator("active turn registry poisoned".into()))?;
-        let turn = turns
-            .get_mut(&active.thread_id)
-            .ok_or_else(|| AgentError::TurnNotActive(active.thread_id.clone()))?;
-        turn.model_input = Some(ingress);
-        drop(turns);
         let input = active.input.clone();
         active
             .core
             .steering_on(async move { input.wait_pending().await });
-        Ok(Self {
+        Self {
             agent,
             active,
             lease,
@@ -72,7 +63,7 @@ impl<'a, 'exec> TurnExecutor<'a, 'exec> {
             driver_failure: None,
             iteration: 0,
             activation: Activation::default(),
-        })
+        }
     }
 
     fn trace(&mut self, kind: TraceEventKind) {
@@ -264,6 +255,23 @@ impl<'a, 'exec> TurnExecutor<'a, 'exec> {
     pub(super) async fn next_event(&mut self, scope: WaitFor) -> Event {
         loop {
             match self.active.core.wait(scope).await {
+                Event::UserInput(input) => {
+                    let result = match input {
+                        UserInput::Text(text) if matches!(scope, WaitFor::Input) => {
+                            return Event::Input(Ok(AgentEvent::User { text }));
+                        }
+                        // During inference or a tool call, record text at the
+                        // next safe iteration boundary just like a refinement.
+                        UserInput::Text(text) => self.active.input.enqueue(text).map(drop),
+                        UserInput::Audio(frame) => self.active.core.audio(frame),
+                        UserInput::Video(frame) => self.active.core.video(frame),
+                    };
+                    if let Err(error) = result {
+                        (self.on_event)(TurnStreamEvent::State(TurnStateEvent::InputRejected {
+                            reason: error.to_string(),
+                        }));
+                    }
+                }
                 Event::Model(ModelEvent::Output(output)) => {
                     (self.on_event)(TurnStreamEvent::Model(TurnModelEvent::SessionOutput(
                         output,

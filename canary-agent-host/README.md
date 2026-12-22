@@ -50,6 +50,37 @@ running.await.unwrap()?;
 # }
 ```
 
+## Local user input
+
+Prepare a handle for each local input thread before starting the host. The
+application can then attach or remove sources while the host runs. Each source
+sends `HostEvent` values, the host crate's name for the runtime's `UserInput`.
+
+```rust
+use canary_agent_host::{AgentHost, AgentRole, HostEvent};
+use tokio::sync::mpsc;
+
+# async fn serve<R: AgentRole + 'static>(mut host: AgentHost<R>) -> canary_agent_runtime::Result<()> {
+let handle = host.handle("conversation");
+let running = tokio::spawn(host.run());
+let (interest_tx, interest_rx) = mpsc::channel(32);
+let registration = handle.submit(interest_rx).await?;
+interest_tx.send(HostEvent::Text("Hello".into())).await.unwrap();
+# drop(interest_tx);
+# drop(handle);
+# Ok(())
+# }
+```
+
+Clone the handle to share it between producers. Call
+`handle.unregister(registration)` to stop listening to a source. Dropping
+all handles lets the thread finish when its remaining sources close.
+Registration and channel sends only confirm local queue admission.
+The Agent journals text, including text received during a tool call at the
+next iteration boundary. Audio and video frames are transient and require
+an active turn. Observe `TurnStateEvent::InputRejected` for rejected input.
+Local input stays on this thread. The channel endpoint carries peer messages.
+
 ## Message handling
 
 The host calls `handle_message` sequentially. A role can retain state between
@@ -74,7 +105,7 @@ such as a rejected request or a notification. A role error terminates the host.
   conversation. The role must check that the task and sharing its result are
   permitted. Raw execution errors stay local.
 - `CancelTask` addresses a running task by conversation and delegation ID.
-  `Abort`, `Steer` and `ModelInput` address an active local thread.
+  `Abort` and `Steer` address an active local thread.
 - `Resume` continues a suspended turn after the application has checked the
   interaction and authorized the resolution. A suspended delegation keeps its
   correlation until resumption. Cancellation of a running turn cannot resolve
@@ -83,7 +114,7 @@ such as a rejected request or a notification. A role error terminates the host.
   pending sends live in memory. An application needing recovery across host
   restarts must persist its own correlation and deduplication state.
 
-Use `with_observer` to observe local stream events, finished executions,
+Use `with_observer` to receive `HostObservation` values for local stream events, finished executions,
 confirmed steering and rejected actions. Keep the observer and role callbacks
 short. They run on the same task as the host loop.
 

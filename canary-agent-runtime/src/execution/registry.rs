@@ -34,6 +34,7 @@ pub(super) enum Class {
     Abort,
     Runtime,
     Control,
+    User,
     Steering,
     Input,
 }
@@ -64,6 +65,7 @@ struct Ready {
     lists: [LinkedList<ByReadiness>; CLASSES],
     owner: Option<Waker>,
     runtime_last: bool,
+    user_last: bool,
 }
 
 impl Ready {
@@ -73,20 +75,33 @@ impl Ready {
         if let Some(abort) = self.lists[Class::Abort as usize].pop_front() {
             return Some(abort);
         }
-        let end = if idle {
-            CLASSES
-        } else {
-            Class::Steering as usize
+        let [_, runtime, control, user, steering, input] = &mut self.lists;
+        let mut next_input = || {
+            if let Some(change) = control.pop_front() {
+                return Some(change);
+            }
+            if !idle {
+                return user.pop_front();
+            }
+            if let Some(pending) = steering.pop_front() {
+                return Some(pending);
+            }
+            // Alternate local user input and other application sources.
+            if self.user_last {
+                input.pop_front().or_else(|| user.pop_front())
+            } else {
+                user.pop_front().or_else(|| input.pop_front())
+            }
         };
-        let (runtime, inputs) = self.lists[..end].split_at_mut(Class::Control as usize);
-        let runtime = &mut runtime[Class::Runtime as usize];
-        let mut next_input = || inputs.iter_mut().find_map(LinkedList::pop_front);
         let node = if self.runtime_last {
             next_input().or_else(|| runtime.pop_front())
         } else {
             runtime.pop_front().or_else(next_input)
         }?;
         self.runtime_last = node.class == Class::Runtime;
+        if matches!(node.class, Class::User | Class::Input) {
+            self.user_last = node.class == Class::User;
+        }
         Some(node)
     }
 }
@@ -179,7 +194,7 @@ impl<'a, E> EventRegistry<'a, E> {
             queue: Arc::downgrade(&self.ready),
             active: AtomicBool::new(true),
         });
-        self.inputs += usize::from(matches!(class, Class::Control | Class::Input));
+        self.inputs += usize::from(matches!(class, Class::Control | Class::User | Class::Input));
         self.interests.insert(node.clone());
         node.wake(); // Install the producer's waker on the first eligible poll.
     }
@@ -197,7 +212,10 @@ impl<'a, E> EventRegistry<'a, E> {
                     unsafe { list.cursor_mut_from_ptr(Arc::as_ptr(&node)).remove() };
                 }
             }
-            self.inputs -= usize::from(matches!(node.class, Class::Control | Class::Input));
+            self.inputs -= usize::from(matches!(
+                node.class,
+                Class::Control | Class::User | Class::Input
+            ));
             self.operations.remove(node.slot); // Destructors may wake other interests.
         }
     }
@@ -414,6 +432,21 @@ mod tests {
         assert_eq!(registry.wait().await, Some(1));
         assert_eq!(registry.wait().await, Some(1));
         assert_eq!(poll_fn(|cx| registry.poll_ready(cx, true)).await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn continuous_user_input_leaves_room_for_steering_and_application_events() {
+        let mut registry = EventRegistry::new();
+        registry.recurring(Registration::new(), Class::User, stream::repeat(1));
+        registry.recurring(Registration::new(), Class::Input, stream::repeat(2));
+        registry.once(Class::Steering, ready(3));
+        assert_eq!(registry.wait().await, Some(1));
+        for expected in [3, 2, 1, 2] {
+            assert_eq!(
+                poll_fn(|cx| registry.poll_ready(cx, true)).await,
+                Some(expected)
+            );
+        }
     }
 
     #[tokio::test]

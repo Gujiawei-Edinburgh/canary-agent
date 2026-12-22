@@ -1,8 +1,8 @@
 use crate::context::{CompactingContextBuilder, ContextBuildInput, ContextBuilder};
 use crate::error::{AgentError, Result};
-use crate::events::{AgentEvent, AgentEventSource};
+use crate::events::{AgentEvent, AgentEventSource, UserInput};
 use crate::execution::{
-    Event, ExecutionConfig, ExecutionCore, InterestHandle, ModelIngress, Registration, WaitFor,
+    Event, ExecutionConfig, ExecutionCore, InterestHandle, Registration, WaitFor,
 };
 use crate::functions::{
     FunctionContext, FunctionExecution, FunctionRecoveryPolicy, FunctionRegistry,
@@ -13,7 +13,7 @@ use crate::metrics::{
     NoopMetricsRecorder, RuntimeMetric,
 };
 use crate::model::{ModelClient, ModelFunctionCall, ModelRequest};
-use crate::model::{ModelDriver, ModelInput, ModelOutput};
+use crate::model::{ModelDriver, ModelOutput};
 #[cfg(test)]
 use crate::model::{ModelResponse, ModelStreamEvent};
 use crate::session::{SessionCoordinator, SessionLease};
@@ -137,6 +137,10 @@ pub enum TurnStateEvent {
         turn_id: TurnId,
     },
     WaitingForInput,
+    /// A user input could not be admitted. The execution remains usable.
+    InputRejected {
+        reason: String,
+    },
     FunctionCallsRequested {
         calls: Vec<crate::model::ModelFunctionCall>,
     },
@@ -292,7 +296,6 @@ pub trait FunctionCallHook: Send + Sync {
 }
 
 struct ActiveTurn {
-    model_input: Option<ModelIngress>,
     id: u64,
     handle: TurnAbortHandle,
     input: Option<InputQueue>,
@@ -450,23 +453,6 @@ impl Agent {
         }
     }
 
-    /// Queue transient input on a live driver after the first RequestStarted.
-    /// Admission is bounded and does not imply provider consumption or persistence.
-    pub fn try_send_model_input(&self, thread_id: &str, input: ModelInput) -> Result<()> {
-        let active = self
-            .active_turns
-            .lock()
-            .map_err(|_| AgentError::SessionCoordinator("active turn registry poisoned".into()))?;
-        let turn = active
-            .get(thread_id)
-            .ok_or_else(|| AgentError::TurnNotActive(thread_id.to_string()))?;
-        let sender = turn
-            .model_input
-            .as_ref()
-            .ok_or_else(|| AgentError::Model("live input unavailable".into()))?;
-        sender.try_send(input)
-    }
-
     pub fn abort(&self, thread_id: &str) -> Result<()> {
         let active = self
             .active_turns
@@ -569,7 +555,6 @@ impl Agent {
         active.insert(
             thread_id.to_string(),
             ActiveTurn {
-                model_input: None,
                 id,
                 handle,
                 input: None,
@@ -698,20 +683,28 @@ impl Agent {
         &'a self,
         mut active: ActiveTurnGuard<'a>,
         metadata: Value,
-        on_event: impl FnMut(TurnStreamEvent) + Send,
+        mut on_event: impl FnMut(TurnStreamEvent) + Send,
     ) -> Result<TurnOutcome> {
         // Reserve the execution before consuming any source. Only acquire
         // the durable lease after the first actual event.
         let thread_id = active.thread_id.as_str();
-        let event = match active.core.wait(WaitFor::Input).await {
-            Event::Input(input) => input?,
-            Event::InputsClosed => return Ok(TurnOutcome::CompletedWithoutMessage),
-            Event::Abort => {
-                return Ok(TurnOutcome::Aborted {
-                    reason: "turn aborted by caller".into(),
-                })
+        let event = loop {
+            match active.core.wait(WaitFor::Input).await {
+                Event::Input(input) => break input?,
+                Event::UserInput(UserInput::Text(text)) => break AgentEvent::User { text },
+                Event::UserInput(_) => {
+                    on_event(TurnStreamEvent::State(TurnStateEvent::InputRejected {
+                        reason: "media requires an active turn".into(),
+                    }))
+                }
+                Event::InputsClosed => return Ok(TurnOutcome::CompletedWithoutMessage),
+                Event::Abort => {
+                    return Ok(TurnOutcome::Aborted {
+                        reason: "turn aborted by caller".into(),
+                    })
+                }
+                _ => unreachable!("no model or tool before first input"),
             }
-            _ => unreachable!("no model or tool before first input"),
         };
         active.enable_steering()?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
@@ -1082,7 +1075,7 @@ impl Agent {
                     &mut on_event,
                     &mut trace_sequence,
                     &mut stats,
-                )?
+                )
                 .run(thread)
                 .await?
             }

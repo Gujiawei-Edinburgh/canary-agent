@@ -1,17 +1,20 @@
-use crate::{AgentRole, HostAction, HostError, HostEvent, Result};
+use crate::{AgentRole, HostAction, HostError, HostEvent, HostObservation, Result};
 use canary_agent_host_channel::{
     delegation_result::Outcome, AgentHostEndpoint, AgentHostMessage, ChannelError,
     DelegationAccepted, DelegationFailure, DelegationOutput, DelegationResult,
 };
-use canary_agent_runtime::{Agent, AgentError, TurnOutcome, TurnStreamEvent};
+use canary_agent_runtime::{
+    Agent, AgentError, InterestHandle, Registration, TurnOutcome, TurnStreamEvent,
+};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-type Observer = Arc<dyn Fn(&str, HostEvent) + Send + Sync>;
+type Observer = Arc<dyn Fn(&str, HostObservation) + Send + Sync>;
 type SendFuture = BoxFuture<'static, std::result::Result<(), ChannelError>>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -40,6 +43,34 @@ pub struct ShutdownHandle(CancellationToken);
 impl ShutdownHandle {
     pub fn shutdown(&self) {
         self.0.cancel();
+    }
+}
+
+/// A local thread's input registrations. Clone to attach independent producers.
+/// The last handle can be dropped to let the execution finish as sources close.
+#[derive(Clone)]
+pub struct AgentHostHandle(watch::Receiver<Option<InterestHandle>>);
+
+impl AgentHostHandle {
+    /// Wait for host startup and register a bounded source on this thread.
+    pub async fn submit(
+        &self,
+        input: mpsc::Receiver<HostEvent>,
+    ) -> canary_agent_runtime::Result<Registration> {
+        let mut ready = self.0.clone();
+        let interests = ready
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| AgentError::Interest("host input closed".into()))?;
+        interests.as_ref().unwrap().register_input(input)
+    }
+
+    pub fn unregister(&self, id: Registration) -> canary_agent_runtime::Result<()> {
+        self.0
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| AgentError::Interest("host input unavailable".into()))?
+            .unregister(id)
     }
 }
 
@@ -75,7 +106,7 @@ impl<R: AgentRole> AgentHost<R> {
             role,
             endpoint,
             observe: Arc::new(|thread_id, event| match event {
-                HostEvent::ActionFailed(error) | HostEvent::Finished(Err(error)) => {
+                HostObservation::ActionFailed(error) | HostObservation::Finished(Err(error)) => {
                     tracing::warn!(thread_id, %error, "host action failed");
                 }
                 _ => {}
@@ -90,6 +121,21 @@ impl<R: AgentRole> AgentHost<R> {
         }
     }
 
+    /// Prepare a local input thread. Call once per thread before run(), then
+    /// clone the returned handle to add or remove sources while running.
+    pub fn handle(&mut self, thread_id: impl Into<String>) -> AgentHostHandle {
+        let (ready, receiver) = watch::channel(None);
+        self.startup.push(HostAction::Run {
+            thread_id: thread_id.into(),
+            metadata: serde_json::Value::Null,
+            configure: Box::new(move |interests| {
+                let _ = ready.send(Some(interests));
+                Ok(())
+            }),
+        });
+        AgentHostHandle(receiver)
+    }
+
     /// Register local work, including long-lived input interests, before receiving.
     pub fn with_startup_action(mut self, action: HostAction) -> Self {
         self.startup.push(action);
@@ -99,7 +145,7 @@ impl<R: AgentRole> AgentHost<R> {
     /// Observe execution and steering results locally. Return promptly.
     pub fn with_observer(
         mut self,
-        observe: impl Fn(&str, HostEvent) + Send + Sync + 'static,
+        observe: impl Fn(&str, HostObservation) + Send + Sync + 'static,
     ) -> Self {
         self.observe = Arc::new(observe);
         self
@@ -121,7 +167,7 @@ impl<R: AgentRole> AgentHost<R> {
                 thread_id, result, ..
             } = completion
             {
-                (self.observe)(&thread_id, HostEvent::Finished(result));
+                (self.observe)(&thread_id, HostObservation::Finished(result));
             }
         }
         result
@@ -224,12 +270,6 @@ impl<R: AgentRole> AgentHost<R> {
                 self.control(&thread_id, || self.agent.abort(&thread_id));
                 Ok(())
             }
-            ModelInput { thread_id, input } => {
-                self.control(&thread_id, || {
-                    self.agent.try_send_model_input(&thread_id, input)
-                });
-                Ok(())
-            }
             Steer { thread_id, text } => {
                 if let Some(receipt) =
                     self.control(&thread_id, || self.agent.steer(&thread_id, text))
@@ -239,8 +279,8 @@ impl<R: AgentRole> AgentHost<R> {
                         async move {
                             let input_id = receipt.input_id.clone();
                             let event = match receipt.wait_recorded().await {
-                                Ok(()) => HostEvent::SteeringRecorded { input_id },
-                                Err(error) => HostEvent::ActionFailed(error),
+                                Ok(()) => HostObservation::SteeringRecorded { input_id },
+                                Err(error) => HostObservation::ActionFailed(error),
                             };
                             observe(&thread_id, event);
                             Completion::Steering
@@ -277,7 +317,7 @@ impl<R: AgentRole> AgentHost<R> {
                     if expected != &suspension_id {
                         (self.observe)(
                             &thread_id,
-                            HostEvent::ActionFailed(AgentError::TurnNotFound(suspension_id)),
+                            HostObservation::ActionFailed(AgentError::TurnNotFound(suspension_id)),
                         );
                         return Ok(());
                     }
@@ -306,7 +346,7 @@ impl<R: AgentRole> AgentHost<R> {
         match result {
             Ok(value) => Some(value),
             Err(error) => {
-                (self.observe)(id, HostEvent::ActionFailed(error));
+                (self.observe)(id, HostObservation::ActionFailed(error));
                 None
             }
         }
@@ -324,13 +364,13 @@ impl<R: AgentRole> AgentHost<R> {
         if self.suspended.contains_key(&thread_id) || !self.active.insert(thread_id.clone()) {
             (self.observe)(
                 &thread_id,
-                HostEvent::ActionFailed(AgentError::TurnAlreadyActive(thread_id.clone())),
+                HostObservation::ActionFailed(AgentError::TurnAlreadyActive(thread_id.clone())),
             );
             return Ok(());
         }
         let observe = self.observe.clone();
         let id = thread_id.clone();
-        let emit = Box::new(move |event| observe(&id, HostEvent::Agent(event)));
+        let emit = Box::new(move |event| observe(&id, HostObservation::Agent(event)));
         let turn = run(self.agent.clone(), thread_id.clone(), emit);
         let mut future = async move {
             Completion::Turn {
@@ -388,7 +428,7 @@ impl<R: AgentRole> AgentHost<R> {
                     .insert(thread_id.clone(), (suspension.id.clone(), key));
             }
         }
-        (self.observe)(&thread_id, HostEvent::Finished(result));
+        (self.observe)(&thread_id, HostObservation::Finished(result));
         Ok(())
     }
 }
