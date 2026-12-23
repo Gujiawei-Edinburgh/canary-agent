@@ -177,6 +177,13 @@ pub enum ModelResponseStatus {
     Failed { error: String },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TurnItemKind {
@@ -263,6 +270,10 @@ pub enum TurnItemKind {
     },
     ToolResumed {
         operation_id: String,
+    },
+    /// A live turn began with this modality. Frame bytes stay in memory.
+    MediaInputStarted {
+        modality: MediaKind,
     },
     UserInput {
         text: String,

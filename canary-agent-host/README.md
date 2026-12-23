@@ -77,8 +77,11 @@ Clone the handle to share it between producers. Call
 all handles lets the thread finish when its remaining sources close.
 Registration and channel sends only confirm local queue admission.
 The Agent journals text, including text received during a tool call at the
-next iteration boundary. Audio and video frames are transient and require
-an active turn. Observe `TurnStateEvent::InputRejected` for rejected input.
+next iteration boundary. `HostEvent::Audio` and `HostEvent::Video` can open a
+turn when the driver supports the modality. The first frame starts the live
+session and the Agent waits for a provider response or another trigger such
+as text. Frame bytes stay transient. Observe `TurnStateEvent::InputRejected`
+for rejected input.
 Local input stays on this thread. The channel endpoint carries peer messages.
 
 ## Message handling

@@ -8,6 +8,7 @@ use crate::{
     ModelCommand, ModelDescriptor, ModelDriver, ModelEvent, ModelIo, ModelRequest,
     ModelSessionContext, RequestResponseDriver, Result, UserInput,
 };
+use canary_agent_kernel::MediaKind;
 use futures_util::{stream, StreamExt};
 pub use registry::Registration;
 use registry::{Class, EventRegistry};
@@ -81,13 +82,13 @@ impl ExecutionConfig {
 }
 
 pub(crate) enum Event {
-    UserInput(UserInput),
     Abort,
     Model(ModelEvent),
     Function(Result<FunctionExecution>),
     Disconnected(AgentError),
     Steering(Result<()>),
     Input(Result<AgentEvent>),
+    Media(MediaKind, Vec<u8>),
     InputsClosed,
 }
 
@@ -194,18 +195,21 @@ impl<'a> ExecutionCore<'a> {
         self.commands = Some(commands);
     }
 
-    pub fn audio(&self, frame: Vec<u8>) -> Result<()> {
-        self.media(ModelInput::Audio(frame))
+    pub fn supports_media(&self, modality: MediaKind) -> bool {
+        match modality {
+            MediaKind::Audio => self.capabilities.audio,
+            MediaKind::Video => self.capabilities.video,
+        }
     }
 
-    pub fn video(&self, frame: Vec<u8>) -> Result<()> {
-        self.media(ModelInput::Video(frame))
-    }
-
-    fn media(&self, input: ModelInput) -> Result<()> {
-        if !self.capabilities.supports(&input) {
+    pub fn media(&self, modality: MediaKind, frame: Vec<u8>) -> Result<()> {
+        if !self.supports_media(modality) {
             return Err(AgentError::Model("unsupported live input modality".into()));
         }
+        let input = match modality {
+            MediaKind::Audio => ModelInput::Audio(frame),
+            MediaKind::Video => ModelInput::Video(frame),
+        };
         let commands = self.commands.as_ref().expect("model started");
         // The owner serializes all sends. Keep one slot for generation.
         if commands.capacity() <= 1 {
@@ -246,8 +250,15 @@ impl<'a> ExecutionCore<'a> {
                     self.registry.recurring(
                         id,
                         Class::User,
-                        stream::poll_fn(move |cx| input.poll_recv(cx))
-                            .map(|item| Completion::Deliver(Event::UserInput(item))),
+                        stream::poll_fn(move |cx| input.poll_recv(cx)).map(|item| {
+                            Completion::Deliver(match item {
+                                UserInput::Text(text) => {
+                                    Event::Input(Ok(AgentEvent::User { text }))
+                                }
+                                UserInput::Audio(bytes) => Event::Media(MediaKind::Audio, bytes),
+                                UserInput::Video(bytes) => Event::Media(MediaKind::Video, bytes),
+                            })
+                        }),
                     );
                 }
                 Some(Completion::Control(Change::Add(id, source))) => {

@@ -54,14 +54,28 @@ the corresponding sender. Text starts or wakes a turn. During a generation
 or tool call, the Agent queues text for the next iteration boundary. In both
 cases it commits text to the journal before generating from that input.
 
+A supported audio or video frame can open a turn. The Agent commits a
+`MediaInputStarted` marker with the modality, opens the live session and
+queues the first frame once. It then waits for input. Frames alone do not
+issue `Generate`. An autonomous driver can start generation zero with
+`ModelEvent::Started { id: 0 }`. Other drivers wait for a trigger such as
+text, steering or an external event. Keep the input source or registration
+handle open while listening for a response.
+
 The execution core checks media against the driver's `ModelCapabilities`.
-Audio and video frames can reach a live session during generation, tool
-execution or idle waits. The adapter defines the encoding. Frames before
-the first turn, unsupported media and full queues produce
-`TurnStateEvent::InputRejected`. A successful channel send confirms local
+An unsupported opening frame produces `TurnStateEvent::InputRejected` and
+leaves the execution waiting without creating a turn. During an active turn,
+frames can reach the driver during generation, tool execution and idle waits.
+The adapter defines the encoding. Unsupported media and a full command
+queue produce `InputRejected`. A successful channel send confirms local
 queue admission only. The bounded command channel reserves space for
 generation. The output channel applies backpressure to the driver. The
 request adapter also buffers synchronous callbacks from a single provider poll.
+
+The journal and trace contain only the opening modality for the media stream.
+If recovery finds a running turn with just this marker, it records an abort.
+The caller can then start a fresh turn. Once text, an external event or a
+model response is committed, the usual recovery rules apply.
 
 `ModelEvent::Output` forwards audio and transcripts as
 `TurnModelEvent::SessionOutput`, including during tools and idle waits.

@@ -1,6 +1,6 @@
 use crate::context::{CompactingContextBuilder, ContextBuildInput, ContextBuilder};
 use crate::error::{AgentError, Result};
-use crate::events::{AgentEvent, AgentEventSource, UserInput};
+use crate::events::{AgentEvent, AgentEventSource};
 use crate::execution::{
     Event, ExecutionConfig, ExecutionCore, InterestHandle, Registration, WaitFor,
 };
@@ -23,8 +23,8 @@ use crate::trace::{
     NoopTraceCollector, TraceCollector, TraceEvent, TraceEventKind, TraceTurnStatus,
 };
 use canary_agent_kernel::events::{
-    new_id, Suspension, SuspensionKind, Thread, TokenUsage, ToolResult, Turn, TurnId, TurnItem,
-    TurnItemKind, TurnItemSource, TurnStatus,
+    new_id, MediaKind, Suspension, SuspensionKind, Thread, TokenUsage, ToolResult, Turn, TurnId,
+    TurnItem, TurnItemKind, TurnItemSource, TurnStatus,
 };
 use canary_agent_kernel::projection::ThreadProjection;
 use canary_agent_kernel::RevisionToken;
@@ -310,46 +310,76 @@ struct ActiveTurnGuard<'a> {
     input: InputQueue,
 }
 
-struct InitialInput {
-    event: AgentEvent,
-    metadata: Value,
+enum InitialInput {
+    UserText(String),
+    Audio(Vec<u8>),
+    Video(Vec<u8>),
+    External {
+        source: String,
+        name: String,
+        payload: Value,
+    },
 }
 
-fn event_fact(event: AgentEvent) -> (TurnItem, TraceEventKind) {
-    match event {
-        AgentEvent::User { text } => (
-            TurnItem::new(
-                TurnItemSource::User,
-                TurnItemKind::UserInput {
-                    text: text.clone(),
-                    response_to: None,
-                },
-            ),
-            TraceEventKind::UserInput {
-                text,
-                response_to: None,
-            },
-        ),
-        AgentEvent::External {
-            source,
-            name,
-            payload,
-        } => (
-            TurnItem::new(
-                TurnItemSource::Runtime,
-                TurnItemKind::ExternalEvent {
-                    source: source.clone(),
-                    name: name.clone(),
-                    payload: payload.clone(),
-                },
-            ),
-            TraceEventKind::ExternalEvent {
+impl From<AgentEvent> for InitialInput {
+    fn from(event: AgentEvent) -> Self {
+        match event {
+            AgentEvent::User { text } => Self::UserText(text),
+            AgentEvent::External {
+                source,
+                name,
+                payload,
+            } => Self::External {
                 source,
                 name,
                 payload,
             },
-        ),
+        }
     }
+}
+
+fn user_text_fact(text: String) -> (TurnItem, TraceEventKind) {
+    (
+        TurnItem::new(
+            TurnItemSource::User,
+            TurnItemKind::UserInput {
+                text: text.clone(),
+                response_to: None,
+            },
+        ),
+        TraceEventKind::UserInput {
+            text,
+            response_to: None,
+        },
+    )
+}
+
+fn external_fact(source: String, name: String, payload: Value) -> (TurnItem, TraceEventKind) {
+    (
+        TurnItem::new(
+            TurnItemSource::Runtime,
+            TurnItemKind::ExternalEvent {
+                source: source.clone(),
+                name: name.clone(),
+                payload: payload.clone(),
+            },
+        ),
+        TraceEventKind::ExternalEvent {
+            source,
+            name,
+            payload,
+        },
+    )
+}
+
+fn media_fact(modality: MediaKind) -> (TurnItem, TraceEventKind) {
+    (
+        TurnItem::new(
+            TurnItemSource::User,
+            TurnItemKind::MediaInputStarted { modality },
+        ),
+        TraceEventKind::MediaInputStarted { modality },
+    )
 }
 
 impl ActiveTurnGuard<'_> {
@@ -690,13 +720,14 @@ impl Agent {
         let thread_id = active.thread_id.as_str();
         let event = loop {
             match active.core.wait(WaitFor::Input).await {
-                Event::Input(input) => break input?,
-                Event::UserInput(UserInput::Text(text)) => break AgentEvent::User { text },
-                Event::UserInput(_) => {
+                Event::Input(input) => break InitialInput::from(input?),
+                Event::Media(modality, _) if !active.core.supports_media(modality) => {
                     on_event(TurnStreamEvent::State(TurnStateEvent::InputRejected {
-                        reason: "media requires an active turn".into(),
+                        reason: "unsupported live input modality".into(),
                     }))
                 }
+                Event::Media(MediaKind::Audio, bytes) => break InitialInput::Audio(bytes),
+                Event::Media(MediaKind::Video, bytes) => break InitialInput::Video(bytes),
                 Event::InputsClosed => return Ok(TurnOutcome::CompletedWithoutMessage),
                 Event::Abort => {
                     return Ok(TurnOutcome::Aborted {
@@ -708,8 +739,7 @@ impl Agent {
         };
         active.enable_steering()?;
         let lease = self.session_coordinator.acquire(thread_id).await?;
-        let input = InitialInput { event, metadata };
-        self.run_turn_internal(Some(input), &mut active, on_event, 0, &lease)
+        self.run_turn_internal(Some((event, metadata)), &mut active, on_event, 0, &lease)
             .await
     }
 
@@ -991,7 +1021,7 @@ impl Agent {
 
     async fn run_turn_internal<'a, F>(
         &'a self,
-        initial: Option<InitialInput>,
+        initial: Option<(InitialInput, Value)>,
         active_turn: &mut ActiveTurnGuard<'a>,
         mut on_event: F,
         mut trace_sequence: u64,
@@ -1009,8 +1039,8 @@ impl Agent {
             Ok(thread) => thread,
             Err(AgentError::ThreadNotFound(_)) => {
                 let mut thread = Thread::new(thread_id);
-                if let Some(initial) = initial.as_ref() {
-                    thread.metadata = initial.metadata.clone();
+                if let Some((_, metadata)) = initial.as_ref() {
+                    thread.metadata = metadata.clone();
                 }
                 thread
             }
@@ -1024,14 +1054,30 @@ impl Agent {
             });
         }
         let recovering = initial.is_none();
-        let turn_id = if let Some(initial) = initial {
+        let mut first_frame = None;
+        let turn_id = if let Some((initial, _)) = initial {
             if let Some(turn_id) = projection.active_turn_id {
                 return Err(AgentError::UnrecoveredTurn {
                     thread_id: thread_id.to_string(),
                     turn_id,
                 });
             }
-            let (item, trace) = event_fact(initial.event);
+            let (item, trace) = match initial {
+                InitialInput::UserText(text) => user_text_fact(text),
+                InitialInput::External {
+                    source,
+                    name,
+                    payload,
+                } => external_fact(source, name, payload),
+                InitialInput::Audio(bytes) => {
+                    first_frame = Some((MediaKind::Audio, bytes));
+                    media_fact(MediaKind::Audio)
+                }
+                InitialInput::Video(bytes) => {
+                    first_frame = Some((MediaKind::Video, bytes));
+                    media_fact(MediaKind::Video)
+                }
+            };
             let mut turn = Turn::new();
             let turn_id = turn.id.clone();
             turn.push_item(item);
@@ -1051,7 +1097,24 @@ impl Agent {
         }));
 
         let mut stats = TurnStats::default();
-        let recovered = if recovering {
+        // The opening frame is transient. A marker alone cannot reconstruct
+        // a request, even if this thread has older conversation history.
+        let recovered = if recovering
+            && thread
+                .turns
+                .iter()
+                .rev()
+                .find(|turn| turn.id == turn_id)
+                .is_some_and(|turn| {
+                    turn.items.len() == 1
+                        && matches!(turn.items[0].kind, TurnItemKind::MediaInputStarted { .. })
+                }) {
+            let reason =
+                "live media interrupted before a replayable input or response was recorded"
+                    .to_string();
+            self.abort_turn(&mut thread, &turn_id, reason.clone())?;
+            Some(TurnOutcome::Aborted { reason })
+        } else if recovering {
             self.recover_pending_function_calls(
                 &mut thread,
                 &turn_id,
@@ -1076,7 +1139,7 @@ impl Agent {
                     &mut trace_sequence,
                     &mut stats,
                 )
-                .run(thread)
+                .run(thread, first_frame)
                 .await?
             }
         };

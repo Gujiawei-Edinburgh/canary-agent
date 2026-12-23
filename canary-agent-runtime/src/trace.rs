@@ -1,5 +1,5 @@
 use crate::functions::FunctionRecoveryPolicy;
-use canary_agent_kernel::{ModelFunctionCall, Suspension, ToolResult};
+use canary_agent_kernel::{MediaKind, ModelFunctionCall, Suspension, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
@@ -17,6 +17,9 @@ pub struct TraceEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TraceEventKind {
+    MediaInputStarted {
+        modality: MediaKind,
+    },
     UserInput {
         text: String,
         response_to: Option<String>,

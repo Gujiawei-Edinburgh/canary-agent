@@ -144,7 +144,7 @@ impl TurnExecutor<'_, '_> {
                         // an already admitted external action.
                         Event::Disconnected(error) => self.driver_failure = Some(error),
                         Event::Input(_)
-                        | Event::UserInput(_)
+                        | Event::Media(..)
                         | Event::InputsClosed
                         | Event::Steering(_) => {
                             unreachable!(

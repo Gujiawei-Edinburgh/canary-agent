@@ -184,6 +184,7 @@ impl ThreadProjection {
                         projection.push_runtime_event(&item.kind);
                     }
                     TurnItemKind::TurnOpened
+                    | TurnItemKind::MediaInputStarted { .. }
                     | TurnItemKind::ModelInputStarted { .. }
                     | TurnItemKind::ModelInputEnded { .. }
                     | TurnItemKind::ModelInputCommitted { .. }

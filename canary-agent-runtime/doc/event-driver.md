@@ -3,7 +3,7 @@
 Use `run_turn` for one user message. It returns the final outcome once tool
 calls and queued refinements have been processed.
 
-Use `run` for dynamic interests or `run_events` for a single borrowed source. The first event opens a turn and
+Use `run` for dynamic interests or `run_events` for a single borrowed source. The first supported input opens a turn and
 acquires the thread lease. An external event can start work without a user
 message. The host chooses which events to deliver.
 
@@ -43,14 +43,14 @@ closure. Calling `abort` while waiting for the first event releases that
 reservation. Steering becomes available once the first input arrives.
 
 ```rust,ignore
-let (user_tx, users) = tokio::sync::mpsc::channel::<AgentEvent>(32);
+let (user_tx, users) = tokio::sync::mpsc::channel::<UserInput>(32);
 let (timer_tx, timers) = tokio::sync::mpsc::channel::<AgentEvent>(8);
 // The application moves the senders into its producers.
 let outcome = agent.run(
     "thread-id",
     serde_json::Value::Null,
     |interests| {
-        interests.register(users)?;
+        interests.register_input(users)?;
         interests.register(timers)?;
         Ok(())
     },
@@ -58,7 +58,11 @@ let outcome = agent.run(
 ).await?;
 ```
 
-Each `register` returns a `Registration`. Transfer a clone of the
+Use `register_input` for text, audio and video. A supported frame can start
+a live turn without a text prompt. The Agent waits for a generation trigger
+after forwarding the frame. See [live input and output](model-drivers.md#live-input-and-output).
+
+Both registration methods return a `Registration`. Transfer a clone of the
 `InterestHandle` to another task to add sources or call
 `interests.unregister(id)` while running. The owner processes changes
 in FIFO order. Each call confirms local queue admission. A full control
@@ -72,7 +76,8 @@ last source closes. The configuration closure above drops its handle on return.
 A recurring `AgentEventSource` waits again after each delivery. Returning
 `Ok(None)` retires only that source. Cancellation takes priority. During
 inference and tools the core drives runtime operations and registration
-changes while leaving application inputs queued. Steering wins a tie with
+changes. User media continues to stream, and user text enters the steering
+queue. Sources added through `register` wait until the turn is idle. Steering wins a tie with
 an application input when the turn parks.
 
 An event contains either user text or an external `source`, `name`, and JSON

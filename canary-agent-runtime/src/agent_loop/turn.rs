@@ -4,12 +4,13 @@
 mod functions;
 mod model;
 use super::{
-    event_fact, ActiveTurnGuard, Agent, AgentError, Event, Result, SessionLease, Thread,
-    TraceEventKind, TurnEventHandler, TurnId, TurnItem, TurnItemKind, TurnItemSource,
+    external_fact, user_text_fact, ActiveTurnGuard, Agent, AgentError, Event, Result, SessionLease,
+    Thread, TraceEventKind, TurnEventHandler, TurnId, TurnItem, TurnItemKind, TurnItemSource,
     TurnModelEvent, TurnOutcome, TurnStateEvent, TurnStats, TurnStatus, TurnStreamEvent, WaitFor,
 };
 use crate::model::ModelResponse;
-use crate::{AgentEvent, ModelEvent, ModelSessionContext, UserInput};
+use crate::{AgentEvent, ModelEvent, ModelSessionContext};
+use canary_agent_kernel::MediaKind;
 
 /// Limits reset when an idle turn wakes. The iteration number and token totals
 /// span the entire turn, including all of its activations.
@@ -86,7 +87,24 @@ impl<'a, 'exec> TurnExecutor<'a, 'exec> {
         }
     }
 
-    pub(super) async fn run(mut self, mut thread: Thread) -> Result<(Thread, TurnOutcome)> {
+    pub(super) async fn run(
+        mut self,
+        mut thread: Thread,
+        first_frame: Option<(MediaKind, Vec<u8>)>,
+    ) -> Result<(Thread, TurnOutcome)> {
+        if let Some((modality, bytes)) = first_frame {
+            // Open the session without requesting a response to an incomplete
+            // utterance. The first generation still uses ID zero.
+            if let Err(error) = self.active.core.media(modality, bytes) {
+                let outcome = self.fail(&mut thread, error.to_string())?;
+                return Ok((thread, outcome));
+            }
+            let terminal;
+            (thread, terminal) = self.wait_for_input(thread).await?;
+            if let Some(outcome) = terminal {
+                return Ok((thread, outcome));
+            }
+        }
         let limits = self.agent.config.turn_execution_limits;
         let outcome = loop {
             if self.active.signal.is_cancelled() {
@@ -241,7 +259,14 @@ impl<'a, 'exec> TurnExecutor<'a, 'exec> {
                 None
             }
             Event::Input(Ok(event)) => {
-                let (item, trace) = event_fact(event);
+                let (item, trace) = match event {
+                    AgentEvent::User { text } => user_text_fact(text),
+                    AgentEvent::External {
+                        source,
+                        name,
+                        payload,
+                    } => external_fact(source, name, payload),
+                };
                 Agent::push_turn_items(&mut thread, self.turn_id, vec![item])?;
                 thread = self.agent.commit_thread(thread, self.lease.fence()).await?;
                 self.trace(trace);
@@ -254,30 +279,27 @@ impl<'a, 'exec> TurnExecutor<'a, 'exec> {
 
     pub(super) async fn next_event(&mut self, scope: WaitFor) -> Event {
         loop {
-            match self.active.core.wait(scope).await {
-                Event::UserInput(input) => {
-                    let result = match input {
-                        UserInput::Text(text) if matches!(scope, WaitFor::Input) => {
-                            return Event::Input(Ok(AgentEvent::User { text }));
-                        }
-                        // During inference or a tool call, record text at the
-                        // next safe iteration boundary just like a refinement.
-                        UserInput::Text(text) => self.active.input.enqueue(text).map(drop),
-                        UserInput::Audio(frame) => self.active.core.audio(frame),
-                        UserInput::Video(frame) => self.active.core.video(frame),
-                    };
-                    if let Err(error) = result {
-                        (self.on_event)(TurnStreamEvent::State(TurnStateEvent::InputRejected {
-                            reason: error.to_string(),
-                        }));
-                    }
+            let result = match self.active.core.wait(scope).await {
+                Event::Media(modality, frame) => self.active.core.media(modality, frame),
+                // During inference or a tool call, record text at the
+                // next safe iteration boundary just like a refinement.
+                Event::Input(Ok(AgentEvent::User { text }))
+                    if matches!(scope, WaitFor::Runtime) =>
+                {
+                    self.active.input.enqueue(text).map(drop)
                 }
                 Event::Model(ModelEvent::Output(output)) => {
                     (self.on_event)(TurnStreamEvent::Model(TurnModelEvent::SessionOutput(
                         output,
                     )));
+                    continue;
                 }
                 event => return event,
+            };
+            if let Err(error) = result {
+                (self.on_event)(TurnStreamEvent::State(TurnStateEvent::InputRejected {
+                    reason: error.to_string(),
+                }));
             }
         }
     }

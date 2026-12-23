@@ -1,10 +1,11 @@
-use super::tests::{test_registry, TestStore};
+use super::tests::{test_registry, RecordingTraceCollector, TestStore};
 use super::*;
 use crate::model::ModelInput;
 use crate::{
     DriverFuture, LiveReceiver, LiveSender, LiveSession, LiveSessionClient, LiveSessionDriver,
-    ModelCommand, ModelDescriptor, ModelEvent, ModelSessionContext,
+    ModelCommand, ModelDescriptor, ModelEvent, ModelSessionContext, UserInput,
 };
+use canary_agent_kernel::MediaKind;
 use serde_json::json;
 use std::time::Duration;
 use tokio::{sync::mpsc, time::timeout};
@@ -93,6 +94,33 @@ impl Harness {
             output,
             store,
         }
+    }
+
+    fn listen(
+        &self,
+    ) -> (
+        mpsc::Sender<UserInput>,
+        tokio::task::JoinHandle<Result<TurnOutcome>>,
+    ) {
+        let agent = self.agent.clone();
+        let (input, source) = mpsc::channel(4);
+        let run = tokio::spawn(async move {
+            agent
+                .run(
+                    "t",
+                    Value::Null,
+                    |handle| handle.register_input(source).map(drop),
+                    |event| {
+                        if let TurnStreamEvent::State(TurnStateEvent::InputRejected { reason }) =
+                            event
+                        {
+                            panic!("unexpected rejection: {reason}");
+                        }
+                    },
+                )
+                .await
+        });
+        (input, run)
     }
 
     async fn generate(&mut self, expected: usize) -> ModelRequest {
@@ -190,6 +218,142 @@ async fn live_session_reuses_transport_across_tools_and_idle_input() {
 }
 
 #[tokio::test]
+async fn audio_opens_a_turn_and_provider_can_start_generation_zero() {
+    timeout(WAIT, async {
+        let mut h = Harness::with_capabilities(crate::ModelCapabilities {
+            autonomous: true,
+            ..crate::ModelCapabilities::LIVE
+        });
+        let trace = Arc::new(RecordingTraceCollector::default());
+        h.agent = h.agent.with_shared_trace_collector(trace.clone());
+        let (input, run) = h.listen();
+        for bytes in [vec![13, 37], vec![42]] {
+            input.send(UserInput::Audio(bytes.clone())).await.unwrap();
+            assert!(matches!(h.commands.recv().await,
+                Some(ModelCommand::Input(ModelInput::Audio(actual))) if actual == bytes));
+        }
+        let thread = h.store.load("t").await.unwrap();
+        assert_eq!(thread.turns.len(), 1);
+        assert_eq!(thread.turns[0].status, TurnStatus::Running);
+        assert_eq!(thread.turns[0].items.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&thread.turns[0].items[0].kind).unwrap(),
+            json!({"type":"media_input_started", "modality":"audio"})
+        );
+        assert!(ThreadProjection::from_thread(&thread)
+            .conversation
+            .is_empty());
+        assert!(matches!(
+            trace.events.lock().unwrap()[0].kind,
+            TraceEventKind::MediaInputStarted {
+                modality: MediaKind::Audio
+            }
+        ));
+
+        h.output.send(ModelEvent::Started { id: 0 }).await.unwrap();
+        h.output
+            .send(ModelEvent::Completed {
+                id: 0,
+                response: ModelResponse::FunctionCalls {
+                    calls: vec![ModelFunctionCall {
+                        call_id: "id".into(),
+                        name: "test_function".into(),
+                        arguments: json!({}),
+                    }],
+                },
+            })
+            .await
+            .unwrap();
+        // The first explicit Generate follows the tool, with no duplicate ID 0.
+        let followup = h.generate(1).await;
+        assert!(matches!(
+            followup.messages.last(),
+            Some(canary_agent_kernel::ChatMessage::Tool { .. })
+        ));
+        h.output.send(answer(1)).await.unwrap();
+        drop(input);
+        run.await.unwrap().unwrap();
+        assert_eq!(
+            h.store.load("t").await.unwrap().turns[0].status,
+            TurnStatus::Completed
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn video_opens_a_turn_and_text_triggers_the_first_explicit_request() {
+    timeout(WAIT, async {
+        let mut h = Harness::with_capabilities(crate::ModelCapabilities {
+            video: true,
+            ..crate::ModelCapabilities::default()
+        });
+        let (input, run) = h.listen();
+        input.send(UserInput::Video(vec![7])).await.unwrap();
+        assert!(matches!(h.commands.recv().await,
+            Some(ModelCommand::Input(ModelInput::Video(bytes))) if bytes == [7]));
+        input
+            .send(UserInput::Text("Describe it".into()))
+            .await
+            .unwrap();
+        let request = h.generate(0).await;
+        assert!(matches!(request.messages.last(),
+            Some(canary_agent_kernel::ChatMessage::User { content }) if content == "Describe it"));
+        let thread = h.store.load("t").await.unwrap();
+        assert_eq!(thread.turns.len(), 1);
+        assert!(matches!(
+            thread.turns[0].items[0].kind,
+            TurnItemKind::MediaInputStarted {
+                modality: MediaKind::Video
+            }
+        ));
+        h.output.send(answer(0)).await.unwrap();
+        drop(input);
+        run.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn media_only_turn_can_be_aborted_or_recovered_without_replaying_frames() {
+    for crash in [false, true] {
+        timeout(WAIT, async {
+            let mut h = Harness::new();
+            let (input, run) = h.listen();
+            input.send(UserInput::Audio(vec![1])).await.unwrap();
+            assert!(matches!(
+                h.commands.recv().await,
+                Some(ModelCommand::Input(ModelInput::Audio(_)))
+            ));
+            let outcome = if crash {
+                run.abort();
+                assert!(run.await.unwrap_err().is_cancelled());
+                assert_eq!(
+                    h.store.load("t").await.unwrap().turns[0].status,
+                    TurnStatus::Running
+                );
+                h.agent.recover_turn("t", |_| {}).await.unwrap()
+            } else {
+                h.agent.abort("t").unwrap();
+                run.await.unwrap().unwrap()
+            };
+            assert!(matches!(outcome, TurnOutcome::Aborted { .. }));
+            assert!(input.is_closed());
+            assert!(h.commands.is_empty());
+            let thread = h.store.load("t").await.unwrap();
+            assert_eq!(thread.turns[0].status, TurnStatus::Aborted);
+            assert!(ThreadProjection::from_thread(&thread)
+                .active_turn_id
+                .is_none());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn registered_text_is_journaled_at_the_boundary_even_on_a_live_session() {
     timeout(WAIT, async {
         let mut h = Harness::new();
@@ -213,11 +377,8 @@ async fn registered_text_is_journaled_at_the_boundary_even_on_a_live_session() {
                 .await
         });
 
-        input.send(UserInput::Audio(vec![0])).await.unwrap();
-        assert_eq!(
-            errors.recv().await.unwrap(),
-            "media requires an active turn"
-        );
+        input.send(UserInput::Video(vec![0])).await.unwrap();
+        assert!(errors.recv().await.unwrap().contains("unsupported"));
         assert!(matches!(
             h.store.load("t").await,
             Err(AgentError::ThreadNotFound(_))
